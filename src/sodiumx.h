@@ -171,14 +171,20 @@ int strcasecmp(const char *s1, const char *s2);
 #define DASH_TILE_H   ((lv_obj_get_width(lv_scr_act()) <= 640) ? 213 : 320)
 #define DASH_TILE_GAP ((lv_obj_get_width(lv_scr_act()) <= 640) ? 17 : 26)
 
-// There is one 'parser' per 'tile'. The parser asynchronously parses all the path set my the xml and adds
-// eatch item. Each parser contains a image scrolling container 'scroller' to show all the game art etc.
-// Each 'tile' is a child of a tileview object 'pagetiles'. These are swiped left and right to change page.
+/* One UI-owned page per configured section, plus built-in Favorites. */
+#define DASH_LIBRARY_PAGES (DASH_MAX_PAGES + 1)
+#define DASH_SEARCH_QUERY_LEN 64
+#ifdef NXDK
+#define DASH_JPEG_BPP 2
+#else
+#define DASH_JPEG_BPP 4
+#endif
 typedef struct
 {
     char page_title[32];
-    void *db_scan_thread;
-    lv_obj_t *tile;     // The tile in the tileview parent 'pagetiles'
+    char search[DASH_SEARCH_QUERY_LEN];
+    bool dirty;
+    bool loading;
     lv_obj_t *scroller; // The scroller contains image containers for each item
 } parse_handle_t;
 
@@ -192,6 +198,8 @@ typedef struct
     int w;
     int h;
     bool prevent_abort;
+    bool failed;
+    lv_coord_t target_w, target_h;
 } jpg_info_t;
 
 typedef struct
@@ -203,6 +211,7 @@ typedef struct
     bool meta_cached;
     jpg_info_t *jpg_info;
     lv_obj_t *shadow_img;
+    lv_obj_t *title_lbl;
 } title_t;
 
 #ifndef NANO_DEBUG_LEVEL
@@ -253,6 +262,7 @@ void dash_network_get_info(dash_net_info_t *info);
 void dash_ftp_start(void);
 void dash_ftp_stop(void);
 
+bool dash_focus_in_menu(void);
 void dash_focus_set_final(lv_obj_t *focus);
 void dash_focus_change_depth(lv_obj_t *new_focus);
 lv_obj_t *dash_focus_pop_depth();
