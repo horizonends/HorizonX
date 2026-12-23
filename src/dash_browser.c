@@ -3,6 +3,7 @@
 
 #include "sodiumx.h"
 #include "dash_anim.h"
+#include "dash_fileops.h"
 
 #define FOLDER_COLOR "#F2E25D"
 #define FILE_COLOR "#FFFFFF"
@@ -13,7 +14,7 @@ typedef struct list_item
     uint8_t is_dir;
 } list_item_t;
 
-static void list_dir(const char *path, list_item_t *list, int *cnt);
+static int list_dir(const char *path, list_item_t *list, int *cnt);
 
 typedef struct
 {
@@ -26,23 +27,57 @@ typedef struct
     lv_obj_t *overlay;
     lv_obj_t *panel;
     lv_obj_t *breadcrumb_label;
+    lv_obj_t *status_label;
     lv_obj_t **row_objs;
+    bool manage;
 } dash_browser_info_t;
+
+enum
+{
+    CLIP_NONE = 0,
+    CLIP_COPY,
+    CLIP_MOVE
+};
+
+static dash_browser_info_t *active_browser = NULL;
+static bool browser_manage_mode = false;
+static int clip_mode = CLIP_NONE;
+static int clip_is_dir = 0;
+static char clip_path[DASH_MAX_PATH];
+static char pending_path[DASH_MAX_PATH];
+static char name_buf[64];
+static int pending_overwrite = 0;
 
 static void browser_update_selection(dash_browser_info_t *dinfo);
 static void browser_close(dash_browser_info_t *dinfo);
+static void browser_open_internal(const char *path, browser_item_selection_cb cb, bool manage, int selected);
+static void browser_reload(void);
+static void browser_set_status(const char *text);
+
+static bool browser_has_selection(dash_browser_info_t *dinfo)
+{
+    return dinfo && dinfo->item_cnt > 0 && dinfo->selected >= 0 && dinfo->selected < dinfo->item_cnt;
+}
+
+static bool browser_selected_path(dash_browser_info_t *dinfo, char *out, size_t out_len)
+{
+    if (!browser_has_selection(dinfo))
+        return false;
+    return dash_fs_join(out, out_len, dinfo->cwd, dinfo->list[dinfo->selected].item);
+}
 
 /* ============================================================
  *  Row highlight
  * ============================================================ */
 static void browser_update_selection(dash_browser_info_t *dinfo)
 {
-    for (int i = 0; i < dinfo->item_cnt; i++)
+    int i;
+    for (i = 0; i < dinfo->item_cnt; i++)
     {
         lv_obj_remove_style(dinfo->row_objs[i], &file_row_selected_style, LV_PART_MAIN);
         lv_obj_add_style(dinfo->row_objs[i], &file_row_style, LV_PART_MAIN);
     }
-    if (dinfo->selected >= 0 && dinfo->selected < dinfo->item_cnt)
+    if (browser_has_selection(dinfo))
     {
         lv_obj_remove_style(dinfo->row_objs[dinfo->selected], &file_row_style, LV_PART_MAIN);
         lv_obj_add_style(dinfo->row_objs[dinfo->selected], &file_row_selected_style, LV_PART_MAIN);
@@ -50,25 +85,383 @@ static void browser_update_selection(dash_browser_info_t *dinfo)
     }
 }
 
+static void browser_set_status(const char *text)
+{
+    if (active_browser && active_browser->status_label)
+        lv_label_set_text(active_browser->status_label, text ? text : "");
+}
+
 /* ============================================================
  *  Close
  * ============================================================ */
 static void browser_close(dash_browser_info_t *dinfo)
 {
-    for (int i = 0; i < dinfo->item_cnt; i++)
+    int i;
+    for (i = 0; i < dinfo->item_cnt; i++)
     {
         lv_mem_free(dinfo->list[i].item);
     }
-    lv_mem_free(dinfo->list);
-    lv_mem_free(dinfo->row_objs);
+    if (dinfo->list)
+        lv_mem_free(dinfo->list);
+    if (dinfo->row_objs)
+        lv_mem_free(dinfo->row_objs);
     lv_mem_free(dinfo->cwd);
 
     if (dinfo->overlay)
     {
         lv_obj_del(dinfo->overlay);
     }
+    if (active_browser == dinfo)
+        active_browser = NULL;
     lv_mem_free(dinfo);
     dash_focus_pop_depth();
+}
+
+static void browser_reload(void)
+{
+    char cwd[DASH_MAX_PATH];
+    browser_item_selection_cb cb;
+    bool manage;
+    int selected;
+
+    if (active_browser == NULL)
+        return;
+
+    strncpy(cwd, active_browser->cwd, sizeof(cwd) - 1);
+    cwd[sizeof(cwd) - 1] = '\0';
+    cb = active_browser->cb;
+    manage = active_browser->manage;
+    selected = active_browser->selected;
+    browser_close(active_browser);
+    browser_open_internal(cwd, cb, manage, selected);
+}
+
+static void browser_go_up(dash_browser_info_t *dinfo)
+{
+    char parent[DASH_MAX_PATH];
+    browser_item_selection_cb cb = dinfo->cb;
+    bool manage = dinfo->manage;
+
+    if (!dash_fs_parent(dinfo->cwd, parent, sizeof(parent)))
+    {
+        browser_close(dinfo);
+        if (manage)
+        {
+            clip_mode = CLIP_NONE;
+            clip_path[0] = '\0';
+        }
+        return;
+    }
+    browser_close(dinfo);
+    browser_open_internal(parent, cb, manage, 0);
+}
+
+/* ============================================================
+ *  File manager actions
+ * ============================================================ */
+static void fm_after_error(const char *msg)
+{
+    browser_set_status(msg);
+}
+
+static void fm_do_delete(void *param)
+{
+    (void)param;
+    if (dash_fs_protect_level(pending_path) == DASH_FS_BLOCK)
+    {
+        fm_after_error("Cannot delete the running HorizonX dashboard.");
+        return;
+    }
+    browser_set_status("Deleting...");
+    lv_refr_now(NULL);
+    if (!dash_fs_delete(pending_path))
+    {
+        fm_after_error("Delete failed.");
+        return;
+    }
+    if (clip_mode != CLIP_NONE && strcmp(clip_path, pending_path) == 0)
+    {
+        clip_mode = CLIP_NONE;
+        clip_path[0] = '\0';
+    }
+    browser_reload();
+}
+
+static void fm_confirm_delete(void)
+{
+    char msg[DASH_MAX_PATH + 80];
+    int level = dash_fs_protect_level(pending_path);
+
+    if (level == DASH_FS_BLOCK)
+    {
+        browser_set_status("Cannot delete the running HorizonX dashboard.");
+        return;
+    }
+    if (level == DASH_FS_WARN)
+    {
+        lv_snprintf(msg, sizeof(msg), "Delete HorizonX dashboard data");
+    }
+    else if (dash_fs_is_dir(pending_path))
+    {
+        lv_snprintf(msg, sizeof(msg), "Delete folder \"%s\"", dash_fs_basename(pending_path));
+    }
+    else
+    {
+        lv_snprintf(msg, sizeof(msg), "Delete \"%s\"", dash_fs_basename(pending_path));
+    }
+    confirmbox_open(msg, fm_do_delete, NULL);
+}
+
+static void fm_finish_paste(void)
+{
+    char dest[DASH_MAX_PATH];
+    const char *base = dash_fs_basename(clip_path);
+
+    if (active_browser == NULL || clip_mode == CLIP_NONE)
+        return;
+    if (!dash_fs_join(dest, sizeof(dest), active_browser->cwd, base))
+    {
+        fm_after_error("Destination path is too long.");
+        return;
+    }
+    if (strcmp(dest, clip_path) == 0)
+    {
+        fm_after_error("Already in this folder.");
+        return;
+    }
+
+    browser_set_status(clip_mode == CLIP_MOVE ? "Moving..." : "Copying...");
+    lv_refr_now(NULL);
+
+    if (pending_overwrite && dash_fs_exists(dest))
+    {
+        if (dash_fs_protect_level(dest) == DASH_FS_BLOCK)
+        {
+            fm_after_error("Cannot replace the running HorizonX dashboard.");
+            return;
+        }
+        if (!dash_fs_delete(dest))
+        {
+            fm_after_error("Could not replace the existing item.");
+            return;
+        }
+    }
+
+    if (clip_mode == CLIP_MOVE)
+    {
+        if (!dash_fs_move(clip_path, dest))
+        {
+            fm_after_error("Move failed.");
+            return;
+        }
+        clip_mode = CLIP_NONE;
+        clip_path[0] = '\0';
+    }
+    else
+    {
+        if (!dash_fs_copy(clip_path, dest))
+        {
+            fm_after_error("Copy failed.");
+            return;
+        }
+    }
+    pending_overwrite = 0;
+    browser_reload();
+}
+
+static void fm_do_paste_overwrite(void *param)
+{
+    (void)param;
+    pending_overwrite = 1;
+    fm_finish_paste();
+}
+
+static void fm_paste(void)
+{
+    char dest[DASH_MAX_PATH];
+    char msg[DASH_MAX_PATH + 48];
+
+    if (active_browser == NULL)
+        return;
+    if (clip_mode == CLIP_NONE || clip_path[0] == '\0')
+    {
+        fm_after_error("Clipboard is empty.");
+        return;
+    }
+    if (dash_fs_is_root(active_browser->cwd))
+    {
+        fm_after_error("Open a drive before pasting.");
+        return;
+    }
+    if (!dash_fs_join(dest, sizeof(dest), active_browser->cwd, dash_fs_basename(clip_path)))
+    {
+        fm_after_error("Destination path is too long.");
+        return;
+    }
+    if (dash_fs_exists(dest))
+    {
+        pending_overwrite = 0;
+        lv_snprintf(msg, sizeof(msg), "Replace \"%s\"", dash_fs_basename(dest));
+        confirmbox_open(msg, fm_do_paste_overwrite, NULL);
+        return;
+    }
+    pending_overwrite = 0;
+    fm_finish_paste();
+}
+
+static void fm_rename_done(void)
+{
+    if (!dash_fs_valid_name(name_buf))
+    {
+        fm_after_error("That name is not valid.");
+        return;
+    }
+    if (!dash_fs_rename(pending_path, name_buf, NULL, 0))
+    {
+        fm_after_error("Rename failed.");
+        return;
+    }
+    browser_reload();
+}
+
+static void fm_new_folder_done(void)
+{
+    char dest[DASH_MAX_PATH];
+    if (active_browser == NULL)
+        return;
+    if (!dash_fs_valid_name(name_buf))
+    {
+        fm_after_error("That name is not valid.");
+        return;
+    }
+    if (!dash_fs_join(dest, sizeof(dest), active_browser->cwd, name_buf))
+    {
+        fm_after_error("Folder path is too long.");
+        return;
+    }
+    if (dash_fs_exists(dest))
+    {
+        fm_after_error("That name already exists.");
+        return;
+    }
+    if (!dash_fs_mkdir(dest))
+    {
+        fm_after_error("Could not create the folder.");
+        return;
+    }
+    browser_reload();
+}
+
+static void fm_copy(void *param)
+{
+    (void)param;
+    dash_overlay_menu_close();
+    if (!browser_selected_path(active_browser, clip_path, sizeof(clip_path)))
+        return;
+    clip_mode = CLIP_COPY;
+    clip_is_dir = active_browser->list[active_browser->selected].is_dir;
+    browser_set_status("Copied. Open a folder and choose Paste.");
+}
+
+static void fm_move(void *param)
+{
+    char path[DASH_MAX_PATH];
+    (void)param;
+    dash_overlay_menu_close();
+    if (!browser_selected_path(active_browser, path, sizeof(path)))
+        return;
+    if (dash_fs_is_drive_root(path) || dash_fs_protect_level(path) == DASH_FS_BLOCK)
+    {
+        fm_after_error("That item cannot be moved.");
+        return;
+    }
+    strncpy(clip_path, path, sizeof(clip_path) - 1);
+    clip_path[sizeof(clip_path) - 1] = '\0';
+    clip_mode = CLIP_MOVE;
+    clip_is_dir = active_browser->list[active_browser->selected].is_dir;
+    browser_set_status("Ready to move. Open a folder and choose Paste.");
+}
+
+static void fm_rename(void *param)
+{
+    (void)param;
+    dash_overlay_menu_close();
+    if (!browser_selected_path(active_browser, pending_path, sizeof(pending_path)))
+        return;
+    if (dash_fs_is_drive_root(pending_path) || dash_fs_protect_level(pending_path) == DASH_FS_BLOCK)
+    {
+        fm_after_error("That item cannot be renamed.");
+        return;
+    }
+    strncpy(name_buf, dash_fs_basename(pending_path), sizeof(name_buf) - 1);
+    name_buf[sizeof(name_buf) - 1] = '\0';
+    dash_keyboard_open(name_buf, sizeof(name_buf), DASH_KB_MODE_FULL, fm_rename_done);
+}
+
+static void fm_delete(void *param)
+{
+    (void)param;
+    dash_overlay_menu_close();
+    if (!browser_selected_path(active_browser, pending_path, sizeof(pending_path)))
+        return;
+    if (dash_fs_is_drive_root(pending_path))
+    {
+        fm_after_error("A drive cannot be deleted.");
+        return;
+    }
+    fm_confirm_delete();
+}
+
+static void fm_new_folder(void *param)
+{
+    (void)param;
+    dash_overlay_menu_close();
+    if (active_browser == NULL || dash_fs_is_root(active_browser->cwd))
+    {
+        fm_after_error("Open a drive before creating a folder.");
+        return;
+    }
+    name_buf[0] = '\0';
+    dash_keyboard_open(name_buf, sizeof(name_buf), DASH_KB_MODE_FULL, fm_new_folder_done);
+}
+
+static void fm_paste_action(void *param)
+{
+    (void)param;
+    dash_overlay_menu_close();
+    fm_paste();
+}
+
+static overlay_menu_item_t fm_items[6];
+
+static void browser_open_actions(dash_browser_info_t *dinfo)
+{
+    int count = 0;
+    overlay_menu_config_t config;
+
+    if (dash_overlay_menu_is_open())
+    {
+        dash_overlay_menu_close();
+        return;
+    }
+
+    if (browser_has_selection(dinfo) && !dash_fs_is_root(dinfo->cwd))
+    {
+        fm_items[count++] = (overlay_menu_item_t){"Copy", LV_SYMBOL_FILE, fm_copy, NULL, NULL};
+        fm_items[count++] = (overlay_menu_item_t){"Move", LV_SYMBOL_RIGHT, fm_move, NULL, NULL};
+        fm_items[count++] = (overlay_menu_item_t){"Rename", LV_SYMBOL_SETTINGS, fm_rename, NULL, NULL};
+        fm_items[count++] = (overlay_menu_item_t){"Delete", LV_SYMBOL_CLOSE, fm_delete, NULL, NULL};
+    }
+    fm_items[count++] = (overlay_menu_item_t){"New Folder", LV_SYMBOL_DIRECTORY, fm_new_folder, NULL, NULL};
+    fm_items[count++] = (overlay_menu_item_t){"Paste", LV_SYMBOL_DOWNLOAD, fm_paste_action, NULL, NULL};
+
+    config.eyebrow = "FILE MANAGER";
+    config.title = browser_has_selection(dinfo) ? dinfo->list[dinfo->selected].item : dinfo->cwd;
+    config.close_hint = "B " LV_SYMBOL_RIGHT " close";
+    config.close_key = DASH_CONTEXT_PAGE;
+    config.items = fm_items;
+    config.item_count = count;
+    dash_overlay_menu_open(&config);
 }
 
 /* ============================================================
@@ -81,7 +474,13 @@ static void browser_key_handler(lv_event_t *event)
 
     if (key == LV_KEY_ESC || key == DASH_KEY_BACK)
     {
-        browser_close(dinfo);
+        browser_go_up(dinfo);
+        return;
+    }
+
+    if (dinfo->manage && (key == DASH_KEY_X || key == DASH_CONTEXT_PAGE))
+    {
+        browser_open_actions(dinfo);
         return;
     }
 
@@ -98,23 +497,26 @@ static void browser_key_handler(lv_event_t *event)
     else if (key == 'L' || key == 'R')
     {
         int jump = (key == 'R') ? 10 : -10;
-        dinfo->selected = LV_CLAMP(0, dinfo->selected + jump, dinfo->item_cnt - 1);
+        if (dinfo->item_cnt > 0)
+            dinfo->selected = LV_CLAMP(0, dinfo->selected + jump, dinfo->item_cnt - 1);
         browser_update_selection(dinfo);
     }
     else if (key == LV_KEY_ENTER)
     {
         char cwd[DASH_MAX_PATH];
-        strcpy(cwd, dinfo->cwd);
-        if (strlen(cwd) > 0) strcat(cwd, "\\");
-        strcat(cwd, dinfo->list[dinfo->selected].item);
+        if (!browser_has_selection(dinfo))
+            return;
+        if (!dash_fs_join(cwd, sizeof(cwd), dinfo->cwd, dinfo->list[dinfo->selected].item))
+            return;
 
-        if (dinfo->cb(cwd)) return;
+        if (dinfo->cb && dinfo->cb(cwd)) return;
 
         if (dinfo->list[dinfo->selected].is_dir)
         {
             browser_item_selection_cb cb = dinfo->cb;
+            bool manage = dinfo->manage;
             browser_close(dinfo);
-            dash_browser_open(cwd, cb);
+            browser_open_internal(cwd, cb, manage, 0);
         }
     }
 }
@@ -122,27 +524,35 @@ static void browser_key_handler(lv_event_t *event)
 /* ============================================================
  *  Open
  * ============================================================ */
-void dash_browser_open(char *path, browser_item_selection_cb cb)
+static void browser_open_internal(const char *path, browser_item_selection_cb cb, bool manage, int selected)
 {
-    int cnt;
+    int cnt = 0;
+    int list_ok;
     dash_browser_info_t *dinfo = lv_mem_alloc(sizeof(dash_browser_info_t));
     lv_memset(dinfo, 0, sizeof(dash_browser_info_t));
 
-    list_dir(path, NULL, &cnt);
-    if (cnt == 0)
+    list_ok = list_dir(path, NULL, &cnt);
+    if (!list_ok)
     {
         lv_mem_free(dinfo);
         return;
     }
 
     dinfo->item_cnt = cnt;
-    dinfo->list = lv_mem_alloc(cnt * sizeof(list_item_t));
-    dinfo->row_objs = lv_mem_alloc(cnt * sizeof(lv_obj_t *));
-    dinfo->cwd = lv_strdup(path);
+    dinfo->list = cnt ? lv_mem_alloc(cnt * sizeof(list_item_t)) : NULL;
+    dinfo->row_objs = cnt ? lv_mem_alloc(cnt * sizeof(lv_obj_t *)) : NULL;
+    dinfo->cwd = lv_strdup(path ? path : "");
     dinfo->cb = cb;
+    dinfo->manage = manage;
     dinfo->selected = 0;
-
-    list_dir(path, dinfo->list, &cnt);
+    if (cnt > 0)
+    {
+        if (selected < 0) selected = 0;
+        if (selected >= cnt) selected = cnt - 1;
+        dinfo->selected = selected;
+        list_dir(path, dinfo->list, &cnt);
+        dinfo->item_cnt = cnt;
+    }
 
     lv_coord_t scr_w = lv_obj_get_width(lv_scr_act());
     lv_coord_t scr_h = lv_obj_get_height(lv_scr_act());
@@ -196,16 +606,17 @@ void dash_browser_open(char *path, browser_item_selection_cb cb)
     lv_obj_t *eyebrow = lv_label_create(header_left);
     lv_obj_add_style(eyebrow, &eyebrow_style, LV_PART_MAIN);
     lv_obj_set_style_text_color(eyebrow, EF_BLUE, LV_PART_MAIN);
-    lv_label_set_text(eyebrow, "BROWSER");
+    lv_label_set_text(eyebrow, manage ? "FILE MANAGER" : "BROWSER");
 
     lv_obj_t *title = lv_label_create(header_left);
     lv_obj_set_style_text_font(title, &dash_font_ui_24, LV_PART_MAIN);
-    lv_label_set_text(title, "Files & XBEs");
+    lv_label_set_text(title, manage ? "Files" : "Files & XBEs");
 
     /* Breadcrumb */
     dinfo->breadcrumb_label = lv_label_create(dinfo->panel);
     lv_obj_add_style(dinfo->breadcrumb_label, &mono_small_style, LV_PART_MAIN);
-    lv_label_set_text_fmt(dinfo->breadcrumb_label, LV_SYMBOL_DIRECTORY " %s", dinfo->cwd);
+    lv_label_set_text_fmt(dinfo->breadcrumb_label, LV_SYMBOL_DIRECTORY " %s",
+                          (dinfo->cwd && dinfo->cwd[0]) ? dinfo->cwd : "Drives");
 
     /* File list container (scrollable) */
     dinfo->file_list_container = lv_obj_create(dinfo->panel);
@@ -244,7 +655,7 @@ void dash_browser_open(char *path, browser_item_selection_cb cb)
     lv_label_set_text(hdr_size, "SIZE");
 
     /* File rows */
-    for (int i = 0; i < cnt; i++)
+    for (int i = 0; i < dinfo->item_cnt; i++)
     {
         lv_obj_t *row = lv_obj_create(dinfo->file_list_container);
         lv_obj_set_size(row, lv_pct(100), LV_SIZE_CONTENT);
@@ -254,20 +665,17 @@ void dash_browser_open(char *path, browser_item_selection_cb cb)
         lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
 
-        /* Icon */
         lv_obj_t *icon = lv_label_create(row);
         lv_obj_set_width(icon, 28);
         lv_label_set_text(icon, dinfo->list[i].is_dir ? LV_SYMBOL_DIRECTORY : LV_SYMBOL_FILE);
         lv_obj_set_style_text_color(icon, EF_FG_MUTED, LV_PART_MAIN);
 
-        /* Name */
         lv_obj_t *name = lv_label_create(row);
         lv_obj_set_flex_grow(name, 1);
         lv_label_set_text(name, dinfo->list[i].item);
         lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
         lv_obj_set_style_text_font(name, &dash_font_ui_14, LV_PART_MAIN);
 
-        /* Size placeholder */
         lv_obj_t *size = lv_label_create(row);
         lv_obj_set_width(size, 100);
         lv_label_set_text(size, dinfo->list[i].is_dir ? "-" : "");
@@ -276,25 +684,80 @@ void dash_browser_open(char *path, browser_item_selection_cb cb)
         dinfo->row_objs[i] = row;
     }
 
-    /* Initial selection */
+    if (dinfo->item_cnt == 0)
+    {
+        lv_obj_t *empty = lv_label_create(dinfo->file_list_container);
+        lv_obj_set_style_pad_all(empty, 12, LV_PART_MAIN);
+        lv_label_set_text(empty, "Empty folder");
+        lv_obj_set_style_text_color(empty, EF_FG_MUTED, LV_PART_MAIN);
+    }
+
     browser_update_selection(dinfo);
 
-    /* Footer */
-    lv_obj_t *footer = lv_label_create(dinfo->panel);
-    lv_obj_add_style(footer, &mono_small_style, LV_PART_MAIN);
-    lv_label_set_text_fmt(footer, "%d items " LV_SYMBOL_DUMMY " sorted by name", cnt);
+    dinfo->status_label = lv_label_create(dinfo->panel);
+    lv_obj_add_style(dinfo->status_label, &mono_small_style, LV_PART_MAIN);
+    if (manage)
+    {
+        if (clip_mode == CLIP_COPY)
+            lv_label_set_text_fmt(dinfo->status_label, "%d items  " LV_SYMBOL_DUMMY "  clipboard copy  " LV_SYMBOL_DUMMY "  X actions", dinfo->item_cnt);
+        else if (clip_mode == CLIP_MOVE)
+            lv_label_set_text_fmt(dinfo->status_label, "%d items  " LV_SYMBOL_DUMMY "  clipboard move  " LV_SYMBOL_DUMMY "  X actions", dinfo->item_cnt);
+        else
+            lv_label_set_text_fmt(dinfo->status_label, "%d items  " LV_SYMBOL_DUMMY "  A open  X actions  B up", dinfo->item_cnt);
+    }
+    else
+    {
+        lv_label_set_text_fmt(dinfo->status_label, "%d items " LV_SYMBOL_DUMMY " sorted by name", dinfo->item_cnt);
+    }
 
-    /* Entry animation */
     dash_anim_overlay_in(dinfo->panel, 300);
 
-    /* Focus management */
     lv_group_add_obj(lv_group_get_default(), dinfo->panel);
     lv_obj_add_event_cb(dinfo->panel, browser_key_handler, LV_EVENT_KEY, dinfo);
     dash_focus_change_depth(dinfo->panel);
+    active_browser = dinfo;
+    browser_manage_mode = manage;
+}
+
+void dash_browser_open(char *path, browser_item_selection_cb cb)
+{
+    browser_open_internal(path, cb, false, 0);
+}
+
+static void file_manager_launch_abort(lv_event_t *event)
+{
+    lv_mem_free(lv_event_get_user_data(event));
+}
+
+static void file_manager_launch(void *param)
+{
+    dash_launcher_go(param);
+}
+
+static bool file_manager_select_cb(const char *selected_path)
+{
+    char cb_text[DASH_MAX_PATH];
+    if (dash_launcher_is_launchable(selected_path))
+    {
+        lv_snprintf(cb_text, DASH_MAX_PATH, "Launch \"%s\"", selected_path);
+        char *t = lv_mem_alloc(DASH_MAX_PATH);
+        strncpy(t, selected_path, DASH_MAX_PATH - 1);
+        t[DASH_MAX_PATH - 1] = '\0';
+        lv_obj_t *cb = confirmbox_open(cb_text, file_manager_launch, t);
+        lv_obj_add_event_cb(cb, file_manager_launch_abort, LV_EVENT_DELETE, t);
+    }
+    return false;
+}
+
+void dash_file_manager_open(void)
+{
+    clip_mode = CLIP_NONE;
+    clip_path[0] = '\0';
+    browser_open_internal(DASH_ROOT_PATH, file_manager_select_cb, true, 0);
 }
 
 /* ============================================================
- *  Directory listing (preserved from original)
+ *  Directory listing
  * ============================================================ */
 static void list_sort(list_item_t *arr, int size)
 {
@@ -321,7 +784,7 @@ static void list_sort(list_item_t *arr, int size)
     }
 }
 
-static void list_dir(const char *path, list_item_t *list, int *cnt)
+static int list_dir(const char *path, list_item_t *list, int *cnt)
 {
     WIN32_FIND_DATA findData;
     HANDLE hFind;
@@ -331,33 +794,43 @@ static void list_dir(const char *path, list_item_t *list, int *cnt)
     *cnt = 0;
 
 #ifdef NXDK
-    if (strcmp(path, DASH_ROOT_PATH) == 0)
+    if (path == NULL || strcmp(path, DASH_ROOT_PATH) == 0)
     {
         static const char root_drives[][3] = {"C:", "D:", "E:", "F:", "G:", "R:", "S:",
                                               "V:", "W:", "A:", "B:", "P:", "Q:", "X:", "Y:", "Z:"};
         int _cnt = 0;
-        for (int i = 0; i < DASH_ARRAY_SIZE(root_drives); i++)
+        for (int n = 0; n < DASH_ARRAY_SIZE(root_drives); n++)
         {
-            if (!nxIsDriveMounted(root_drives[i][0]))
+            if (!nxIsDriveMounted(root_drives[n][0]))
             {
                 continue;
             }
             if (list != NULL)
             {
-                list[_cnt].item = lv_strdup(root_drives[i]);
+                list[_cnt].item = lv_strdup(root_drives[n]);
                 list[_cnt].is_dir = 1;
             }
             _cnt++;
         }
         *cnt = _cnt;
-        return;
+        return 1;
     }
 #endif
 
-    lv_snprintf(searchPath, MAX_PATH, "%s\\*", path);
+    if (path == NULL)
+        path = DASH_ROOT_PATH;
+
+    if (!dash_fs_join(searchPath, sizeof(searchPath), path, "*"))
+        return 0;
+
     hFind = FindFirstFileA(searchPath, &findData);
 
-    if (hFind == INVALID_HANDLE_VALUE) return;
+    if (hFind == INVALID_HANDLE_VALUE)
+    {
+        /* Empty folders can fail FindFirstFile on some hosts. Treat a real
+         * directory as an empty listing so the manager can still open it. */
+        return dash_fs_is_dir(path) ? 1 : 0;
+    }
 
     do
     {
@@ -375,4 +848,5 @@ static void list_dir(const char *path, list_item_t *list, int *cnt)
     if (list) list_sort(list, i);
     FindClose(hFind);
     *cnt = i;
+    return 1;
 }

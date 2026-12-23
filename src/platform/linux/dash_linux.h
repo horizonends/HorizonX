@@ -28,3 +28,21 @@ unsigned long GetFileAttributes(const char *path);
 
 #define FindFirstFile FindFirstFileA
 #define FindNextFile FindNextFileA
+
+int CopyFileA(const char *existing, const char *new_path, int fail_if_exists);
+int MoveFileA(const char *existing, const char *new_path);
+int DeleteFileA(const char *path);
+int CreateDirectoryA(const char *path, void *security);
+int RemoveDirectoryA(const char *path);
+
+#define CopyFile CopyFileA
+#define MoveFile MoveFileA
+#define DeleteFile DeleteFileA
+#define CreateDirectory CreateDirectoryA
+#define RemoveDirectory RemoveDirectoryA
+#ifndef TRUE
+#define TRUE 1
+#endif
+#ifndef FALSE
+#define FALSE 0
+#endif
