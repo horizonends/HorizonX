@@ -1033,86 +1033,33 @@ static void ftp_cmd_stor(ftp_data_t *ftp)
 	// reply to ftp client that we are ready
 	ftp_send(ftp, "150 Connected to port %u\r\n", ftp->data_port);
 
-	//
+	FRESULT file_err = FR_OK;
+	err_t con_err;
 	struct pbuf *p = NULL;
-	int8_t file_err = 0;
-	int8_t con_err = 0;
-	int8_t too_large = 0;
-	uint32_t bytes_written = 0;
-	ULONGLONG received = 0;
-	/* FATX cannot store a file larger than 4 GiB minus 1 byte. */
-	const ULONGLONG fatx_max_file = 0xFFFFFFFFULL;
-	while (1)
+	while ((con_err = netconn_recv_tcp_pbuf(ftp->dataconn, &p)) == ERR_OK)
 	{
-		// receive data from ftp client ok?
-		con_err = netconn_recv_tcp_pbuf(ftp->dataconn, &p);
-
-		// socket closed? (end of file)
-		if (con_err == ERR_CLSD)
-		{
-			break;
-		}
-
-		// other error?
-		if (con_err != ERR_OK && con_err != ERR_CLSD)
-		{
-			ftp_send(ftp, "426 Error during file transfer: %d\r\n", con_err);
-			break;
-		}
-
-		if (p != NULL && received + p->tot_len > fatx_max_file)
-		{
-			pbuf_free(p);
-			p = NULL;
-			too_large = 1;
-			break;
-		}
-		if (p != NULL)
-			received += p->tot_len;
-
-		// housekeeping
-		file_err = ftps_f_write(&ftp->file, p, p->tot_len, (uint32_t *)&bytes_written);
+		if (!p) break;
+		file_err = ftps_f_write(&ftp->file, p);
 		pbuf_free(p);
 		p = NULL;
-
-		// error in nested loop?
 		if (file_err != FR_OK)
-		{
-			ftp_send(ftp, "451 Communication error during transfer\r\n");
 			break;
-		}
 	}
 
-	// close file
-	file_err = ftps_f_close(&ftp->file);
-	if (too_large)
-	{
-		ftps_f_unlink(ftp->path);
-		file_err = FR_DISK_ERR;
-	}
-	else if (file_err != FR_OK)
-	{
-		ftp_send(ftp, "451 Communication error during transfer\r\n");
-	}
-
-	// feedback
-	FTP_CONN_DEBUG(ftp, "Wrote %u bytes\r\n", (unsigned)ftp->file.write_total);
-
-	// go up a level again
+	data_con_close(ftp);
+	FRESULT close_err = ftps_f_close(&ftp->file);
 	path_up_a_level(ftp->path);
 
-	// close data connection
-	data_con_close(ftp);
-
-	// all was good
-	if (too_large)
-	{
-		ftp_send(ftp, "552 File exceeds the 4 GB FATX limit\r\n");
-	}
-	else if (file_err == FR_OK)
-	{
+	// Send a single final reply. A successful close cannot undo a failed transfer.
+	if (file_err == FR_FILE_TOO_LARGE)
+		ftp_send(ftp, "552 File exceeds the FATX limit of 4294967295 bytes.%s\r\n",
+		         close_err == FR_OK ? "" : " Partial file cleanup failed.");
+	else if (file_err != FR_OK || close_err != FR_OK)
+		ftp_send(ftp, "451 File write failed.\r\n");
+	else if (con_err != ERR_CLSD)
+		ftp_send(ftp, "426 Error during file transfer: %d\r\n", con_err);
+	else
 		ftp_send(ftp, "226 File successfully transferred\r\n");
-	}
 }
 
 static void ftp_cmd_mkd(ftp_data_t *ftp)
@@ -1411,8 +1358,7 @@ static void ftp_cmd_size(ftp_data_t *ftp)
 	}
 	else
 	{
-		ftp_send(ftp, "213 %lu\r\n", ftp->finfo.fsize);
-		ftps_f_close(&ftp->file);
+		ftp_send(ftp, "213 %lu\r\n", (unsigned long)ftp->finfo.fsize);
 	}
 
 	// go up a level again

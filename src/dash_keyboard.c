@@ -99,6 +99,7 @@ static const uint32_t char_colors[CHARS_PER_PETAL] = {
 
 static struct {
     bool open;
+    bool secret;
     int  mode;               /* DASH_KB_MODE_FULL or _NUMERIC */
 
     /* Caller's buffer */
@@ -210,9 +211,15 @@ void dash_keyboard_init(void)
 
 void dash_keyboard_open(char *buf, int buf_size, int mode, void (*on_done)(void))
 {
-    if (kb.open) return;
+    if (kb.open || !buf || buf_size < 1) return;
 
     kb.open = true;
+    kb.secret = mode == DASH_KB_MODE_PASSWORD;
+    if (kb.secret)
+    {
+        memset(buf, 0, buf_size);
+        mode = DASH_KB_MODE_FULL;
+    }
     kb.mode = mode;
     kb.buf = buf;
     kb.buf_size = buf_size;
@@ -286,7 +293,7 @@ void dash_keyboard_close(bool confirm)
     if (!kb.open) return;
     kb.open = false;
 
-    if (!confirm) {
+    if (!confirm && !kb.secret) {
         /* Restore original text */
         strncpy(kb.buf, kb.backup, kb.buf_size - 1);
         kb.buf[kb.buf_size - 1] = '\0';
@@ -311,24 +318,14 @@ void dash_keyboard_close(bool confirm)
         kb.scrim = NULL;
     }
 
-    /* Notify caller on confirm */
-    if (confirm && kb.on_done) {
-        kb.on_done();
-    }
-
-    /* Clear object pointers */
-    kb.focus_obj = NULL;
-    kb.text_bar = NULL;
-    kb.text_label = NULL;
-    kb.hint_bar = NULL;
-    kb.flower_bg = NULL;
-    kb.center_label = NULL;
-    kb.digit_strip = NULL;
-    memset(kb.petal_obj, 0, sizeof(kb.petal_obj));
-    memset(kb.char_circle, 0, sizeof(kb.char_circle));
-    memset(kb.char_label, 0, sizeof(kb.char_label));
-    memset(kb.digit_cell, 0, sizeof(kb.digit_cell));
-    memset(kb.digit_label, 0, sizeof(kb.digit_label));
+    /* A confirmation callback can open a new keyboard. Release the old
+     * session first. A password is available only during that callback. */
+    void (*done)(void) = kb.on_done;
+    char *secret = kb.secret ? kb.buf : NULL;
+    int length = kb.buf_size;
+    memset(&kb, 0, sizeof(kb));
+    if (confirm && done) done();
+    if (secret) memset(secret, 0, length);
 }
 
 bool dash_keyboard_is_open(void)
@@ -644,7 +641,7 @@ static void kb_update_text(void)
         if (i == kb.cursor && kb.cursor_visible) {
             display[pos++] = '|';
         }
-        display[pos++] = kb.buf[i];
+        display[pos++] = kb.secret ? '*' : kb.buf[i];
     }
     if (kb.cursor == len && kb.cursor_visible) {
         display[pos++] = '|';
@@ -936,13 +933,14 @@ static void kb_key_handler(lv_event_t *event)
 static int kb_snapshot(char *buf, int size)
 {
     if (!kb.open) return 0;
+    if (kb.secret) return dash_snapshot_printf(buf, size, "keyboard=open mode=password\n");
 
     if (kb.mode == DASH_KB_MODE_FULL) {
-        return snprintf(buf, size,
+        return dash_snapshot_printf(buf, size,
             "keyboard=open mode=full charset=%s cursor=%d petal=%d text=\"%s\"\n",
             charset_names[kb_active_charset()], kb.cursor, kb.current_petal, kb.buf);
     } else {
-        return snprintf(buf, size,
+        return dash_snapshot_printf(buf, size,
             "keyboard=open mode=numeric cursor=%d selected=%d text=\"%s\"\n",
             kb.cursor, kb.digit_selected, kb.buf);
     }
