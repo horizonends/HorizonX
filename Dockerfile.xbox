@@ -6,6 +6,7 @@ COPY patches/nxdk/xid_driver.c /usr/src/nxdk/lib/usb/libusbohci_xbox/xid_driver.
 COPY patches/nxdk/xid_driver.h /usr/src/nxdk/lib/usb/libusbohci_xbox/xid_driver.h
 COPY patches/nxdk/SDL_xboxjoystick.c /usr/src/nxdk/lib/sdl/SDL2/src/joystick/xbox/SDL_xboxjoystick.c
 COPY patches/nxdk/pbkit.c /usr/src/nxdk/lib/pbkit/pbkit.c
+COPY patches/nxdk/lwipopts.h /usr/src/nxdk/lib/net/nforceif/include/lwipopts.h
 ENV NXDK_DIR=/usr/src/nxdk
 RUN cd /usr/src/nxdk && make tools -j$(nproc)
 RUN eval $(/usr/src/nxdk/bin/activate -s); cd /usr/src/nxdk && make NXDK_ONLY=y -j$(nproc)
