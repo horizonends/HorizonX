@@ -1037,7 +1037,11 @@ static void ftp_cmd_stor(ftp_data_t *ftp)
 	struct pbuf *p = NULL;
 	int8_t file_err = 0;
 	int8_t con_err = 0;
+	int8_t too_large = 0;
 	uint32_t bytes_written = 0;
+	ULONGLONG received = 0;
+	/* FATX cannot store a file larger than 4 GiB minus 1 byte. */
+	const ULONGLONG fatx_max_file = 0xFFFFFFFFULL;
 	while (1)
 	{
 		// receive data from ftp client ok?
@@ -1056,9 +1060,20 @@ static void ftp_cmd_stor(ftp_data_t *ftp)
 			break;
 		}
 
+		if (p != NULL && received + p->tot_len > fatx_max_file)
+		{
+			pbuf_free(p);
+			p = NULL;
+			too_large = 1;
+			break;
+		}
+		if (p != NULL)
+			received += p->tot_len;
+
 		// housekeeping
 		file_err = ftps_f_write(&ftp->file, p, p->tot_len, (uint32_t *)&bytes_written);
 		pbuf_free(p);
+		p = NULL;
 
 		// error in nested loop?
 		if (file_err != FR_OK)
@@ -1070,13 +1085,18 @@ static void ftp_cmd_stor(ftp_data_t *ftp)
 
 	// close file
 	file_err = ftps_f_close(&ftp->file);
-	if (file_err != FR_OK)
+	if (too_large)
+	{
+		ftps_f_unlink(ftp->path);
+		file_err = FR_DISK_ERR;
+	}
+	else if (file_err != FR_OK)
 	{
 		ftp_send(ftp, "451 Communication error during transfer\r\n");
 	}
 
 	// feedback
-	FTP_CONN_DEBUG(ftp, "Wrote %u bytes\r\n", ftp->file.write_total);
+	FTP_CONN_DEBUG(ftp, "Wrote %u bytes\r\n", (unsigned)ftp->file.write_total);
 
 	// go up a level again
 	path_up_a_level(ftp->path);
@@ -1085,7 +1105,11 @@ static void ftp_cmd_stor(ftp_data_t *ftp)
 	data_con_close(ftp);
 
 	// all was good
-	if (file_err == FR_OK)
+	if (too_large)
+	{
+		ftp_send(ftp, "552 File exceeds the 4 GB FATX limit\r\n");
+	}
+	else if (file_err == FR_OK)
 	{
 		ftp_send(ftp, "226 File successfully transferred\r\n");
 	}
