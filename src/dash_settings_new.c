@@ -786,6 +786,10 @@ static void build_system(lv_obj_t *body)
     create_toggle_row_cb(body, "Show Hidden Games",
         "Include games hidden from the library.",
         dash_hidden_show_hidden_ptr(), on_show_hidden_changed, false);
+    create_text_row(body, "Parental password",
+        dash_parental_has_password() ? "Enter a new password to replace the current one."
+                                     : "Set a password before locking games.",
+        dash_parental_password_buf(), dash_parental_password_buf_size(), false);
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -904,6 +908,7 @@ static void settings_on_close(void)
     *dash_music_ui_volume_ptr() = choice_to_volume(ui_volume_choice);
     dash_music_save();
     dash_music_apply_settings();
+    dash_parental_commit_password();
     dash_statusbar_refresh();
     dash_scroller_apply_view();
     dash_theme_apply();

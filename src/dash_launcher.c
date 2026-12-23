@@ -127,9 +127,25 @@ bool dash_launcher_is_launchable(const char *file_path)
     return false;
 }
 
+static char parental_launch_path[DASH_MAX_PATH];
+
+static void parental_launch_continue(void)
+{
+    dash_parental_allow_next_launch();
+    dash_launcher_go(parental_launch_path);
+}
+
 void dash_launcher_go(const char *selected_path)
 {
     static const char *no_meta = "No Meta-Data";
+
+    if (dash_parental_is_locked(selected_path) && !dash_parental_consume_launch_pass())
+    {
+        strncpy(parental_launch_path, selected_path, sizeof(parental_launch_path) - 1);
+        parental_launch_path[sizeof(parental_launch_path) - 1] = '\0';
+        dash_parental_challenge(parental_launch_continue);
+        return;
+    }
     char cmd[SQL_MAX_COMMAND_LEN];
     char time_str[20];
     launch_param_t *launch_params = lv_mem_alloc(sizeof(launch_param_t));

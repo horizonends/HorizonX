@@ -267,7 +267,7 @@ static void dash_settings_new(void *param)
 {
     (void)param;
     extern void dash_settings_new_open(void);
-    dash_settings_new_open();
+    dash_parental_guard_settings(dash_settings_new_open);
 }
 
 static void dash_utilities(void *param)
