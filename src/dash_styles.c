@@ -77,16 +77,12 @@ lv_color_t dash_accent_from_enum(dash_accent_t a)
  * ============================================================ */
 void dash_styles_init(lv_color_t theme_colour)
 {
-    dash_base_theme_color = theme_colour;
-    dash_accent_color = theme_colour;
-
     /* ── Legacy styles (preserved for menu widget, synop, etc.) ── */
 
     lv_style_init(&dash_background_style);
     lv_style_set_border_width(&dash_background_style, 0);
     lv_style_set_radius(&dash_background_style, 0);
     lv_style_set_bg_color(&dash_background_style, EF_BG_DIM);
-    lv_style_set_bg_grad_color(&dash_background_style, theme_colour);
     lv_style_set_bg_grad_dir(&dash_background_style, LV_GRAD_DIR_VER);
 
     lv_style_init(&menu_table_style);
@@ -124,7 +120,6 @@ void dash_styles_init(lv_color_t theme_colour)
     lv_style_set_text_line_space(&object_style, 10);
 
     lv_style_init(&menu_table_highlight_style);
-    lv_style_set_bg_color(&menu_table_highlight_style, theme_colour);
 
     lv_style_init(&titleview_style);
     lv_style_set_radius(&titleview_style, 0);
@@ -137,7 +132,6 @@ void dash_styles_init(lv_color_t theme_colour)
     lv_style_init(&titleview_image_container_style);
     lv_style_set_radius(&titleview_image_container_style, 0);
     lv_style_set_bg_color(&titleview_image_container_style, EF_BG1);
-    lv_style_set_border_color(&titleview_image_container_style, lv_color_darken(theme_colour, 100));
     lv_style_set_pad_all(&titleview_image_container_style, 0);
     lv_style_set_border_width(&titleview_image_container_style, 1);
 
@@ -148,7 +142,6 @@ void dash_styles_init(lv_color_t theme_colour)
     lv_style_set_text_align(&titleview_image_text_style, LV_TEXT_ALIGN_CENTER);
 
     lv_style_init(&titleview_header_footer_style);
-    lv_style_set_bg_color(&titleview_header_footer_style, theme_colour);
     lv_style_set_text_color(&titleview_header_footer_style, lv_color_white());
     lv_style_set_text_font(&titleview_header_footer_style, &dash_font_ui_26);
 
@@ -185,17 +178,14 @@ void dash_styles_init(lv_color_t theme_colour)
 
     /* Active tab: accent bg tint, accent text, accent border */
     lv_style_init(&tab_active_style);
-    lv_style_set_bg_color(&tab_active_style, dash_accent_color);
     lv_style_set_bg_opa(&tab_active_style, 31); /* ~12% */
     lv_style_set_border_width(&tab_active_style, 1);
-    lv_style_set_border_color(&tab_active_style, dash_accent_color);
     lv_style_set_border_opa(&tab_active_style, 77); /* ~30% */
     lv_style_set_radius(&tab_active_style, LV_RADIUS_CIRCLE);
     lv_style_set_pad_left(&tab_active_style, 18);
     lv_style_set_pad_right(&tab_active_style, 18);
     lv_style_set_pad_top(&tab_active_style, 8);
     lv_style_set_pad_bottom(&tab_active_style, 8);
-    lv_style_set_text_color(&tab_active_style, dash_accent_color);
     lv_style_set_text_font(&tab_active_style, &dash_font_ui_14);
 
     /* Inactive tab: muted text, no bg */
@@ -212,10 +202,8 @@ void dash_styles_init(lv_color_t theme_colour)
 
     /* Focused tab (during tab navigation): same as active but brighter */
     lv_style_init(&tab_focused_style);
-    lv_style_set_bg_color(&tab_focused_style, dash_accent_color);
     lv_style_set_bg_opa(&tab_focused_style, 51); /* ~20% */
     lv_style_set_border_width(&tab_focused_style, 1);
-    lv_style_set_border_color(&tab_focused_style, dash_accent_color);
     lv_style_set_border_opa(&tab_focused_style, 128); /* ~50% */
     lv_style_set_radius(&tab_focused_style, LV_RADIUS_CIRCLE);
     lv_style_set_pad_left(&tab_focused_style, 18);
@@ -242,7 +230,6 @@ void dash_styles_init(lv_color_t theme_colour)
     /* Focused tile: accent border 3px */
     lv_style_init(&rail_tile_focused_style);
     lv_style_set_border_width(&rail_tile_focused_style, 3);
-    lv_style_set_border_color(&rail_tile_focused_style, dash_accent_color);
     lv_style_set_border_opa(&rail_tile_focused_style, LV_OPA_COVER);
     lv_style_set_outline_width(&rail_tile_focused_style, 0);
 
@@ -300,7 +287,6 @@ void dash_styles_init(lv_color_t theme_colour)
 
     /* Selected menu item: accent gradient bg, white text, translateX(4px) */
     lv_style_init(&overlay_item_focused_style);
-    lv_style_set_bg_color(&overlay_item_focused_style, dash_accent_color);
     lv_style_set_bg_opa(&overlay_item_focused_style, 46); /* ~18% */
     lv_style_set_radius(&overlay_item_focused_style, 10);
     lv_style_set_text_color(&overlay_item_focused_style, lv_color_white());
@@ -351,10 +337,8 @@ void dash_styles_init(lv_color_t theme_colour)
 
     /* Active nav item: accent bg 14%, accent text */
     lv_style_init(&panel_nav_item_active_style);
-    lv_style_set_bg_color(&panel_nav_item_active_style, dash_accent_color);
     lv_style_set_bg_opa(&panel_nav_item_active_style, 36); /* ~14% */
     lv_style_set_radius(&panel_nav_item_active_style, 8);
-    lv_style_set_text_color(&panel_nav_item_active_style, dash_accent_color);
     lv_style_set_border_width(&panel_nav_item_active_style, 0);
 
     /* ── Settings controls ── */
@@ -383,7 +367,6 @@ void dash_styles_init(lv_color_t theme_colour)
 
     /* Toggle on: accent color */
     lv_style_init(&toggle_on_style);
-    lv_style_set_bg_color(&toggle_on_style, dash_accent_color);
     lv_style_set_bg_opa(&toggle_on_style, LV_OPA_COVER);
     lv_style_set_radius(&toggle_on_style, LV_RADIUS_CIRCLE);
     lv_style_set_border_width(&toggle_on_style, 0);
@@ -462,7 +445,6 @@ void dash_styles_init(lv_color_t theme_colour)
     lv_style_set_text_font(&file_row_style, &dash_font_ui_14);
 
     lv_style_init(&file_row_selected_style);
-    lv_style_set_bg_color(&file_row_selected_style, dash_accent_color);
     lv_style_set_bg_opa(&file_row_selected_style, 31); /* ~12% */
     lv_style_set_text_color(&file_row_selected_style, lv_color_white());
 
@@ -522,7 +504,29 @@ void dash_styles_init(lv_color_t theme_colour)
     lv_style_set_text_color(&meta_pill_style, EF_FG);
     lv_style_set_text_font(&meta_pill_style, &dash_font_ui_12);
 
+    dash_styles_set_accent(theme_colour);
     lv_obj_mark_layout_as_dirty(lv_scr_act());
+}
+
+void dash_styles_set_accent(lv_color_t theme_colour)
+{
+    dash_base_theme_color = theme_colour;
+    dash_accent_color = theme_colour;
+    lv_style_set_bg_grad_color(&dash_background_style, theme_colour);
+    lv_style_set_bg_color(&menu_table_highlight_style, theme_colour);
+    lv_style_set_border_color(&titleview_image_container_style, lv_color_darken(theme_colour, 100));
+    lv_style_set_bg_color(&titleview_header_footer_style, theme_colour);
+    lv_style_set_bg_color(&tab_active_style, dash_accent_color);
+    lv_style_set_border_color(&tab_active_style, dash_accent_color);
+    lv_style_set_text_color(&tab_active_style, dash_accent_color);
+    lv_style_set_bg_color(&tab_focused_style, dash_accent_color);
+    lv_style_set_border_color(&tab_focused_style, dash_accent_color);
+    lv_style_set_border_color(&rail_tile_focused_style, dash_accent_color);
+    lv_style_set_bg_color(&overlay_item_focused_style, dash_accent_color);
+    lv_style_set_bg_color(&panel_nav_item_active_style, dash_accent_color);
+    lv_style_set_text_color(&panel_nav_item_active_style, dash_accent_color);
+    lv_style_set_bg_color(&toggle_on_style, dash_accent_color);
+    lv_style_set_bg_color(&file_row_selected_style, dash_accent_color);
 }
 
 /* ============================================================
