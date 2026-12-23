@@ -7,6 +7,8 @@
 #include "dash_context_menu.h"
 #include "dash_backup.h"
 #include "dash_panel.h"
+#include "dash_favorites.h"
+#include "dash_scroller.h"
 #include "dash_pill_data.h"
 
 /* ── Sliced pill button builder ── */
@@ -119,6 +121,8 @@ static void pill_btn_restyle(lv_obj_t *btn, const pill_btn_style_t *style, lv_co
 static int ctx_db_id = -1;
 static char ctx_title[MAX_META_LEN];
 static char ctx_title_id[16];
+static char ctx_launch_path[DASH_MAX_PATH];
+static char ctx_fav_label[32];
 
 /* ── Backup browser state ── */
 static lv_obj_t *backup_status_lbl = NULL;
@@ -153,6 +157,8 @@ static int ctx_db_callback(void *param, int argc, char **argv, char **azColName)
             strncpy(ctx_title_id, argv[i], sizeof(ctx_title_id) - 1);
         else if (strcmp(azColName[i], "title") == 0 && argv[i])
             strncpy(ctx_title, argv[i], sizeof(ctx_title) - 1);
+        else if (strcmp(azColName[i], "launch_path") == 0 && argv[i])
+            strncpy(ctx_launch_path, argv[i], sizeof(ctx_launch_path) - 1);
     }
     return 0;
 }
@@ -161,10 +167,25 @@ static int ctx_db_callback(void *param, int argc, char **argv, char **azColName)
  *  Context menu — uses shared overlay menu widget
  * ══════════════════════════════════════════════════════════════════ */
 static void ctx_open_backup_browser(void *param);
+static void ctx_toggle_favorite(void *param);
 
 static overlay_menu_item_t ctx_items[] = {
     {"Manage Save Backups", LV_SYMBOL_UPLOAD, NULL, NULL, NULL},
+    {"Add to Favorites", LV_SYMBOL_OK, NULL, NULL, NULL},
 };
+
+static void ctx_toggle_favorite(void *param)
+{
+    (void)param;
+    if (ctx_launch_path[0] == '\0')
+        return;
+    dash_favorites_toggle(ctx_launch_path);
+    dash_overlay_menu_close();
+    dash_scroller_reload_page("Favorites");
+    const char *current = dash_scroller_get_current_title();
+    if (current && strcmp(current, "Favorites") != 0)
+        dash_scroller_reload_page(current);
+}
 
 void dash_context_menu_open(int db_id)
 {
@@ -176,6 +197,7 @@ void dash_context_menu_open(int db_id)
     ctx_db_id = db_id;
     ctx_title[0] = '\0';
     ctx_title_id[0] = '\0';
+    ctx_launch_path[0] = '\0';
 
     char cmd[SQL_MAX_COMMAND_LEN];
     lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_GET_BY_ID, db_id);
@@ -184,6 +206,10 @@ void dash_context_menu_open(int db_id)
 
     /* Wire up callback (can't be static const because cb_param changes) */
     ctx_items[0].cb = ctx_open_backup_browser;
+    lv_snprintf(ctx_fav_label, sizeof(ctx_fav_label), "%s",
+                dash_favorites_contains(ctx_launch_path) ? "Remove from Favorites" : "Add to Favorites");
+    ctx_items[1].label = ctx_fav_label;
+    ctx_items[1].cb = ctx_toggle_favorite;
 
     overlay_menu_config_t config = {
         .eyebrow    = ctx_title_id[0] ? ctx_title_id : "GAME",

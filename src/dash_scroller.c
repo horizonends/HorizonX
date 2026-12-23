@@ -180,10 +180,11 @@ static lv_ll_t jpeg_decomp_list;
 static int tab_index_for_page(const char *page_title)
 {
     if (strcmp(page_title, "Recent") == 0)       return 0;
-    if (strcmp(page_title, "Applications") == 0)  return 2;
-    if (strcmp(page_title, "Homebrew") == 0)      return 2;
-    if (strcmp(page_title, "Apps") == 0)          return 2;
-    return 1; /* "Games" and anything else → Games tab */
+    if (strcmp(page_title, "Favorites") == 0)    return 1;
+    if (strcmp(page_title, "Applications") == 0)  return 3;
+    if (strcmp(page_title, "Homebrew") == 0)      return 3;
+    if (strcmp(page_title, "Apps") == 0)          return 3;
+    return 2; /* "Games" and anything else → Games tab */
 }
 
 static void dash_scroller_sync_tab(void)
@@ -770,6 +771,17 @@ static void item_selection_callback(lv_event_t *event)
             dash_context_menu_open(t->db_id);
             return;
         }
+        else if (key == DASH_KEY_BACK && selected_index > 0)
+        {
+            char cmd[SQL_MAX_COMMAND_LEN];
+            lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_GET_LAUNCH_PATH, t->db_id);
+            db_command_with_callback(cmd, get_launch_path_callback, NULL);
+            dash_favorites_toggle(dash_launch_path);
+            dash_scroller_reload_page("Favorites");
+            if (parsers[page_current] && strcmp(parsers[page_current]->page_title, "Favorites") != 0)
+                dash_scroller_reload_page(parsers[page_current]->page_title);
+            return;
+        }
         else if (key == DASH_SETTINGS_PAGE)
         {
             dash_mainmenu_open();
@@ -1004,6 +1016,13 @@ static void item_scan_add(lv_obj_t *scroller, item_strings_callback_t *item_cb)
         }
 
         strncpy(t->title, item->title, sizeof(t->title) - 1);
+        if (item->launch_path && dash_favorites_contains(item->launch_path))
+        {
+            lv_obj_t *star = lv_label_create(tile);
+            lv_label_set_text(star, LV_SYMBOL_OK);
+            lv_obj_set_style_text_color(star, lv_color_hex(0xA7C080), LV_PART_MAIN);
+            lv_obj_align(star, LV_ALIGN_TOP_RIGHT, -10, 8);
+        }
         add_count++;
         dash_printf(LEVEL_TRACE, "[SCAN] Added tile #%d: '%s' (db_id=%d)\n",
                     add_count, t->title, t->db_id);
@@ -1080,6 +1099,20 @@ static int db_scan_thread_f(void *param)
                     SQL_TITLE_DB_ID "," SQL_TITLE_NAME "," SQL_TITLE_LAUNCH_PATH,
                     dash_settings.earliest_recent_date, dash_settings.max_recent_items);
         dash_printf(LEVEL_TRACE, "[SCAN] Recent query: %s\n", cmd);
+        db_command_with_callback(cmd, item_scan_callback, &item_cb);
+        item_scan_add(p->scroller, &item_cb);
+    }
+    else if (strcmp(p->page_title, "Favorites") == 0)
+    {
+        lv_snprintf(cmd, sizeof(cmd),
+                    "SELECT t.%s, t.%s, t.%s FROM %s t "
+                    "INNER JOIN favorites f ON t.%s = f.launch_path "
+                    "WHERE t.%s != \"__RECENT__\" "
+                    "GROUP BY t.%s ORDER BY f.starred_at DESC",
+                    SQL_TITLE_DB_ID, SQL_TITLE_NAME, SQL_TITLE_LAUNCH_PATH,
+                    SQL_TITLES_NAME, SQL_TITLE_LAUNCH_PATH, SQL_TITLE_PAGE,
+                    SQL_TITLE_LAUNCH_PATH);
+        dash_printf(LEVEL_TRACE, "[SCAN] Favorites query: %s\n", cmd);
         db_command_with_callback(cmd, item_scan_callback, &item_cb);
         item_scan_add(p->scroller, &item_cb);
     }
@@ -1176,9 +1209,30 @@ void dash_scroller_clear_page(const char *page_title)
     }
 }
 
+void dash_scroller_reload_page(const char *page_title)
+{
+    dash_scroller_clear_page(page_title);
+    for (int i = 0; i < DASH_MAX_PAGES; i++)
+    {
+        if (parsers[i] && strcmp(parsers[i]->page_title, page_title) == 0)
+        {
+            parsers[i]->db_scan_thread = SDL_CreateThread(
+                db_scan_thread_f, "reload_thread", parsers[i]);
+            break;
+        }
+    }
+}
+
 void dash_scroller_rescan_page(const char *page_title)
 {
     dash_printf(LEVEL_TRACE, "[RESCAN] Clearing and rescanning '%s'\n", page_title);
+
+    /* Favorites is a saved shortlist, not a disk scan page. */
+    if (page_title && strcmp(page_title, "Favorites") == 0)
+    {
+        dash_scroller_reload_page(page_title);
+        return;
+    }
 
     /* Clear existing tiles from the scroller */
     dash_scroller_clear_page(page_title);
@@ -1370,6 +1424,17 @@ void dash_scroller_scan_db()
     toml_table_t *paths = dash_search_paths;
     toml_array_t *pages = toml_array_in(paths, "pages");
     int dash_num_pages = LV_MIN(toml_array_nelem(pages), DASH_MAX_PAGES);
+    bool toml_has_favorites = false;
+    for (int i = 0; i < dash_num_pages; i++)
+    {
+        toml_datum_t name_str = toml_string_in(toml_table_at(pages, i), "name");
+        if (name_str.ok && strcmp(name_str.u.s, "Favorites") == 0)
+            toml_has_favorites = true;
+    }
+    /* Keep one slot free for the built-in Favorites page. */
+    if (!toml_has_favorites && dash_num_pages >= DASH_MAX_PAGES)
+        dash_num_pages = DASH_MAX_PAGES - 1;
+
 
     /* Clean up old parsers */
     for (int i = 0; i < DASH_MAX_PAGES; i++)
@@ -1435,6 +1500,70 @@ void dash_scroller_scan_db()
         parser->db_scan_thread = SDL_CreateThread(db_scan_thread_f, "game_parser_thread", parser);
     }
 
+    /* Built-in Favorites page, unless the TOML already defines one.
+     * Insert it after Recent so LB/RB order matches the tab bar. */
+    {
+        bool has_favorites = toml_has_favorites;
+        for (int i = 0; i < dash_num_pages; i++)
+        {
+            if (parsers[i] && strcmp(parsers[i]->page_title, "Favorites") == 0)
+                has_favorites = true;
+        }
+        if (!has_favorites && dash_num_pages < DASH_MAX_PAGES)
+        {
+            int i = dash_num_pages;
+            for (int pidx = 0; pidx < dash_num_pages; pidx++)
+            {
+                if (parsers[pidx] && strcmp(parsers[pidx]->page_title, "Recent") == 0)
+                {
+                    i = pidx + 1;
+                    break;
+                }
+            }
+            for (int shift = dash_num_pages; shift > i; shift--)
+                parsers[shift] = parsers[shift - 1];
+            if (page_current >= i)
+                page_current++;
+
+            parse_handle_t *parser = lv_mem_alloc(sizeof(parse_handle_t));
+            assert(parser);
+            parsers[i] = parser;
+            lv_memset(parser, 0, sizeof(parse_handle_t));
+            strncpy(parser->page_title, "Favorites", sizeof(parser->page_title) - 1);
+
+            lv_obj_t *scroller = lv_obj_create(rail_wrap);
+            parser->scroller = scroller;
+            parser->tile = scroller;
+            lv_obj_update_layout(rail_wrap);
+            lv_coord_t wrap_w = lv_obj_get_width(rail_wrap);
+            lv_coord_t wrap_h = lv_obj_get_height(rail_wrap);
+            lv_obj_set_size(scroller, wrap_w, wrap_h);
+            lv_obj_set_pos(scroller, 0, 0);
+            lv_obj_set_style_bg_opa(scroller, LV_OPA_TRANSP, LV_PART_MAIN);
+            lv_obj_set_style_border_width(scroller, 0, LV_PART_MAIN);
+            lv_obj_set_style_pad_all(scroller, 0, LV_PART_MAIN);
+            lv_obj_set_style_radius(scroller, 0, LV_PART_MAIN);
+            lv_obj_clear_flag(scroller, LV_OBJ_FLAG_SCROLLABLE);
+
+            title_t *t = lv_mem_alloc(sizeof(title_t));
+            t->db_id = -1;
+            t->jpg_info = NULL;
+            strcpy(t->title, "No item selected");
+            lv_obj_t *null_item = lv_obj_create(scroller);
+            null_item->user_data = t;
+            lv_obj_add_flag(null_item, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_size(null_item, 0, 0);
+            lv_group_add_obj(lv_group_get_default(), null_item);
+            lv_obj_add_event_cb(null_item, item_selection_callback, LV_EVENT_KEY, NULL);
+            lv_obj_add_event_cb(null_item, item_selection_callback, LV_EVENT_FOCUSED, NULL);
+
+            if (i != page_current)
+                lv_obj_add_flag(scroller, LV_OBJ_FLAG_HIDDEN);
+
+            parser->db_scan_thread = SDL_CreateThread(db_scan_thread_f, "game_parser_thread", parser);
+        }
+    }
+
     /* Point rail to the current page's scroller */
     if (parsers[page_current])
     {
@@ -1486,6 +1615,13 @@ const char *dash_scroller_get_title(int index)
 {
     if (index >= DASH_MAX_PAGES || parsers[index] == NULL) return NULL;
     return parsers[index]->page_title;
+}
+
+const char *dash_scroller_get_current_title(void)
+{
+    if (parsers[page_current])
+        return parsers[page_current]->page_title;
+    return NULL;
 }
 
 int dash_scroller_get_page_count()
@@ -1548,6 +1684,11 @@ void dash_scroller_resort_page(const char *page_title)
 {
     char cmd[SQL_MAX_COMMAND_LEN];
     int sort_index;
+    if (page_title && (strcmp(page_title, "Favorites") == 0 || strcmp(page_title, "Recent") == 0))
+    {
+        dash_scroller_reload_page(page_title);
+        return;
+    }
     if (dash_scroller_get_sort_value(page_title, &sort_index) == false) return;
 
     lv_obj_t *scroller = NULL;

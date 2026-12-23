@@ -228,6 +228,8 @@ bool db_init(char *err_msg, int err_msg_len)
         assert(rc == SQLITE_OK);
     }
 
+    dash_favorites_init();
+
     return !need_game_rebuild;
 }
 

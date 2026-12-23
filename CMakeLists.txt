@@ -80,6 +80,7 @@ set(SOURCES
     src/dash_perf.c
     src/dash_backdrop.c
     src/dash_prerender.c
+    src/dash_favorites.c
     src/img_sodiumx_glyph.c
     src/img_sodiumx_wordmark.c
     src/img_start_menu_pill.c

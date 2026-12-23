@@ -44,6 +44,7 @@ int strcasecmp(const char *s1, const char *s2);
 #include "dash_backup.h"
 #include "dash_panel.h"
 #include "dash_context_menu.h"
+#include "dash_favorites.h"
 #include "dash_overlay_menu.h"
 #include "dash_keyboard.h"
 #include "dash_perf.h"
@@ -103,7 +104,7 @@ int strcasecmp(const char *s1, const char *s2);
 #endif
 
 #ifndef DASH_MAX_PAGES
-#define DASH_MAX_PAGES 8
+#define DASH_MAX_PAGES 9
 #endif
 
 #ifndef DASH_MAX_PATHS_PER_PAGE

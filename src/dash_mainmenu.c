@@ -153,7 +153,7 @@ static void rescan_all_cb(void *param)
     for (int i = 0; i < cnt; i++)
     {
         const char *name = dash_scroller_get_title(i);
-        if (name && strcmp(name, "Recent") != 0)
+        if (name && strcmp(name, "Recent") != 0 && strcmp(name, "Favorites") != 0)
         {
             dash_scroller_rescan_page(name);
         }
@@ -178,7 +178,7 @@ static void dash_rescan_library(void *param)
     for (int i = 0; i < page_cnt; i++)
     {
         const char *name = dash_scroller_get_title(i);
-        if (!name || strcmp(name, "Recent") == 0) continue;
+        if (!name || strcmp(name, "Recent") == 0 || strcmp(name, "Favorites") == 0) continue;
         items[item_cnt].str = name;
         items[item_cnt].cb = rescan_page_cb;
         items[item_cnt].callback_param = (void *)name;
