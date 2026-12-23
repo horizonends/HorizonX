@@ -19,6 +19,7 @@ static const lang_row_t lang_rows[] = {
     { "menu.system", { "System Information", "Informations systeme", "Systeminformationen", "Informacion del sistema" } },
     { "menu.search", { "Search Library", "Rechercher la bibliotheque", "Bibliothek suchen", "Buscar en la biblioteca" } },
     { "menu.random", { "Random Game", "Jeu au hasard", "Zufallsspiel", "Juego al azar" } },
+    { "set.covers", { "Download cover art", "Telecharger les jaquettes", "Cover laden", "Descargar caratulas" } },
     { "menu.files", { "File Manager", "Gestionnaire de fichiers", "Dateimanager", "Administrador de archivos" } },
     { "menu.updates", { "Check for Updates", "Verifier les mises a jour", "Nach Updates suchen", "Buscar actualizaciones" } },
     { "menu.rescan", { "Rescan Library", "Rescanner la bibliotheque", "Bibliothek neu einlesen", "Volver a escanear" } },

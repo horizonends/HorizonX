@@ -479,6 +479,9 @@ static void build_display(lv_obj_t *body)
     create_toggle_row(body, dash_tr("set.wallpaper"),
         "Show wallpaper.jpg from the theme folder or the HorizonX data folder.",
         dash_theme_wallpaper_ptr(), false);
+    create_toggle_row(body, dash_tr("set.covers"),
+        "Download missing cover art when the console is online.",
+        dash_cover_enabled_ptr(), false);
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -936,6 +939,7 @@ static void settings_on_close(void)
     dash_parental_commit_password();
     dash_lang_save();
     dash_smb_save();
+    dash_cover_save();
     dash_scroller_rescan_page("Network");
     dash_statusbar_refresh();
     dash_scroller_apply_view();

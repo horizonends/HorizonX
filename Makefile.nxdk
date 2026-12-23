@@ -54,6 +54,7 @@ SRCS += \
     $(CURDIR)/src/dash_lang.c \
     $(CURDIR)/src/dash_random.c \
     $(CURDIR)/src/dash_smb.c \
+    $(CURDIR)/src/dash_cover.c \
     $(CURDIR)/src/dash_update.c \
     $(CURDIR)/src/dash_https.c \
     $(CURDIR)/src/dash_sysrng.c \
