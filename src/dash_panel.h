@@ -56,6 +56,7 @@ int dash_panel_get_section(void);
 
 /* Force rebuild the right body (e.g. after async data arrives). */
 void dash_panel_rebuild_body(void);
+void dash_panel_refresh_labels(void);
 
 /* Check if a panel is currently open. */
 bool dash_panel_is_open(void);

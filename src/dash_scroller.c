@@ -1955,6 +1955,16 @@ int dash_scroller_get_item_count(void)
     return (cnt > 1) ? cnt - 1 : 0; /* subtract null item */
 }
 
+int dash_scroller_get_item_id(int index)
+{
+    if (!parsers[page_current] || parsers[page_current]->loading ||
+        index < 1 || index > dash_scroller_get_item_count())
+        return -1;
+    lv_obj_t *tile = lv_obj_get_child(rail, index);
+    title_t *t = tile ? tile->user_data : NULL;
+    return t ? t->db_id : -1;
+}
+
 const char *dash_scroller_get_focused_title(void)
 {
     if (!rail) return NULL;
