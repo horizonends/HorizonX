@@ -49,6 +49,7 @@ SRCS += \
     $(CURDIR)/src/dash_favorites.c \
     $(CURDIR)/src/dash_hidden.c \
     $(CURDIR)/src/dash_theme.c \
+    $(CURDIR)/src/dash_music.c \
     $(CURDIR)/src/dash_update.c \
     $(CURDIR)/src/dash_https.c \
     $(CURDIR)/src/dash_sysrng.c \
