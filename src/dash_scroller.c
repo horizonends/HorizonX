@@ -829,6 +829,7 @@ static void rail_update_focus(bool animate)
                     dash_backdrop_update(t->jpg_info->thumb_path);
                 else
                     dash_backdrop_update(NULL);
+                dash_music_focus_title(t->db_id);
             }
         }
         return;
@@ -903,6 +904,7 @@ static void rail_update_focus(bool animate)
         {
             dash_backdrop_update(NULL);
         }
+        dash_music_focus_title(t->db_id);
     }
 
     /* Update indicator dots */
@@ -1027,6 +1029,7 @@ static void item_selection_callback(lv_event_t *event)
                 platform_get_iso8601_time(time_str);
                 lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_SET_LAST_LAUNCH_DATETIME, time_str, t->db_id);
                 db_command_with_callback(cmd, NULL, NULL);
+                dash_music_stop();
                 lv_set_quit(LV_QUIT_OTHER);
             }
             return;

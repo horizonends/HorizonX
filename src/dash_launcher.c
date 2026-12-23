@@ -192,6 +192,7 @@ void dash_launcher_go(const char *selected_path)
 
     // Setup launch path then quit
     strcpy(dash_launch_path, launch_params->selected_path);
+    dash_music_stop();
     lv_set_quit(LV_QUIT_OTHER);
 
     lv_mem_free(launch_params);

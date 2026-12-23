@@ -707,13 +707,46 @@ static void build_network(lv_obj_t *body)
 /* ══════════════════════════════════════════════════════════════════
  *  Section: Audio (view-only for now)
  * ══════════════════════════════════════════════════════════════════ */
+static uint8_t music_volume_choice;
+static uint8_t ui_volume_choice;
+
+static uint8_t volume_to_choice(uint8_t volume)
+{
+    if (volume >= 100) return 4;
+    return (uint8_t)((volume + 12) / 25);
+}
+
+static uint8_t choice_to_volume(uint8_t choice)
+{
+    if (choice > 4) choice = 4;
+    return (uint8_t)(choice * 25);
+}
+
+static void on_music_changed(void)
+{
+    dash_music_apply_settings();
+}
+
 static void build_audio(lv_obj_t *body)
 {
+    static const char *volume_labels[] = { "0", "25", "50", "75", "100" };
+
     section_header(body, "Audio", "Sound configuration.");
     reset_toggle_rows();
 
     create_toggle_row(body, "UI sound effects", NULL,
         &dash_settings.ui_sounds, true);
+    ui_volume_choice = volume_to_choice(*dash_music_ui_volume_ptr());
+    create_cycle_row(body, "UI volume",
+        "Used when UI sound effects are enabled.",
+        &ui_volume_choice, volume_labels, 5, false);
+    create_toggle_row_cb(body, "Background Music",
+        "Play horizonx.wav from the focused game folder. Off until you enable it.",
+        dash_music_enabled_ptr(), on_music_changed, false);
+    music_volume_choice = volume_to_choice(*dash_music_volume_ptr());
+    create_cycle_row(body, "Music volume",
+        "Separate from UI sound volume.",
+        &music_volume_choice, volume_labels, 5, false);
 }
 
 static void on_show_hidden_changed(void)
@@ -867,6 +900,10 @@ static void settings_on_close(void)
     net_restore_snapshot();
     dash_settings_apply(false);
     dash_theme_save();
+    *dash_music_volume_ptr() = choice_to_volume(music_volume_choice);
+    *dash_music_ui_volume_ptr() = choice_to_volume(ui_volume_choice);
+    dash_music_save();
+    dash_music_apply_settings();
     dash_statusbar_refresh();
     dash_scroller_apply_view();
     dash_theme_apply();
