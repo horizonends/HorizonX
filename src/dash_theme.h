@@ -14,8 +14,7 @@ extern "C" {
 
 void dash_theme_init(void);
 lv_color_t dash_theme_accent(lv_color_t fallback);
-void dash_theme_show_wallpaper(void);
-void dash_theme_hide_wallpaper(void);
+void dash_theme_attach(lv_obj_t *background);
 int dash_theme_count(void);
 const char *dash_theme_label(int index);
 int dash_theme_selected(void);

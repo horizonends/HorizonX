@@ -161,7 +161,6 @@ enum {
 
 #define SQL_TITLE_INSERT                \
     "INSERT INTO "SQL_TITLES_NAME  " (" \
-            SQL_TITLE_DB_ID        ", " \
             SQL_TITLE_TITLE_ID     ", " \
             SQL_TITLE_NAME         ", " \
             SQL_TITLE_LAUNCH_PATH  ", " \
@@ -172,9 +171,9 @@ enum {
             SQL_TITLE_OVERVIEW     ", " \
             SQL_TITLE_LAST_LAUNCH  ", " \
             SQL_TITLE_RATING       ") " \
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)"
-#define SQL_TITLE_INSERT_FORMAT "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s"
-#define SQL_TITLE_INSERT_CNT 11
+            "VALUES(?,?,?,?,?,?,?,?,?,?)"
+#define SQL_TITLE_INSERT_FORMAT "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s"
+#define SQL_TITLE_INSERT_CNT 10
 
 #define SQL_SETTINGS_DELETE_TABLE \
     "DROP TABLE IF EXISTS "SQL_SETTINGS_NAME
