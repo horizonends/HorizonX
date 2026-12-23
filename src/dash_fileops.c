@@ -269,7 +269,7 @@ static char partition_drive(int partition)
     }
 }
 
-static bool running_dashboard_path(char *out, size_t out_len)
+bool dash_fs_running_path(char *out, size_t out_len)
 {
     char raw[DASH_MAX_PATH];
     USHORT len;
@@ -322,7 +322,7 @@ static bool running_dashboard_path(char *out, size_t out_len)
     return true;
 }
 #else
-static bool running_dashboard_path(char *out, size_t out_len)
+bool dash_fs_running_path(char *out, size_t out_len)
 {
     ssize_t n;
     if (out == NULL || out_len < 2)
@@ -347,7 +347,7 @@ int dash_fs_protect_level(const char *path)
     if (path == NULL || path[0] == '\0')
         return DASH_FS_OK;
 
-    if (running_dashboard_path(running, sizeof(running)))
+    if (dash_fs_running_path(running, sizeof(running)))
     {
         if (path_equal(path, running))
             return DASH_FS_BLOCK;

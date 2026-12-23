@@ -14,7 +14,7 @@ extern "C" {
 
 #include <stdbool.h>
 
-#define OVERLAY_MENU_MAX_ITEMS 12
+#define OVERLAY_MENU_MAX_ITEMS 16
 
 typedef struct {
     const char *label;
