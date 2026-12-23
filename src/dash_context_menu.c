@@ -8,6 +8,7 @@
 #include "dash_backup.h"
 #include "dash_panel.h"
 #include "dash_favorites.h"
+#include "dash_hidden.h"
 #include "dash_scroller.h"
 #include "dash_pill_data.h"
 
@@ -123,6 +124,7 @@ static char ctx_title[MAX_META_LEN];
 static char ctx_title_id[16];
 static char ctx_launch_path[DASH_MAX_PATH];
 static char ctx_fav_label[32];
+static char ctx_hide_label[24];
 
 /* ── Backup browser state ── */
 static lv_obj_t *backup_status_lbl = NULL;
@@ -168,10 +170,12 @@ static int ctx_db_callback(void *param, int argc, char **argv, char **azColName)
  * ══════════════════════════════════════════════════════════════════ */
 static void ctx_open_backup_browser(void *param);
 static void ctx_toggle_favorite(void *param);
+static void ctx_toggle_hidden(void *param);
 
 static overlay_menu_item_t ctx_items[] = {
     {"Manage Save Backups", LV_SYMBOL_UPLOAD, NULL, NULL, NULL},
     {"Add to Favorites", LV_SYMBOL_OK, NULL, NULL, NULL},
+    {"Hide Game", LV_SYMBOL_EYE_CLOSE, NULL, NULL, NULL},
 };
 
 static void ctx_toggle_favorite(void *param)
@@ -185,6 +189,27 @@ static void ctx_toggle_favorite(void *param)
     const char *current = dash_scroller_get_current_title();
     if (current && strcmp(current, "Favorites") != 0)
         dash_scroller_reload_page(current);
+}
+
+static void ctx_reload_library_pages(void)
+{
+    int cnt = dash_scroller_get_page_count();
+    for (int i = 0; i < cnt; i++)
+    {
+        const char *name = dash_scroller_get_title(i);
+        if (name)
+            dash_scroller_reload_page(name);
+    }
+}
+
+static void ctx_toggle_hidden(void *param)
+{
+    (void)param;
+    if (ctx_launch_path[0] == '\0')
+        return;
+    dash_hidden_toggle(ctx_launch_path);
+    dash_overlay_menu_close();
+    ctx_reload_library_pages();
 }
 
 void dash_context_menu_open(int db_id)
@@ -210,6 +235,10 @@ void dash_context_menu_open(int db_id)
                 dash_favorites_contains(ctx_launch_path) ? "Remove from Favorites" : "Add to Favorites");
     ctx_items[1].label = ctx_fav_label;
     ctx_items[1].cb = ctx_toggle_favorite;
+    lv_snprintf(ctx_hide_label, sizeof(ctx_hide_label), "%s",
+                dash_hidden_contains(ctx_launch_path) ? "Unhide Game" : "Hide Game");
+    ctx_items[2].label = ctx_hide_label;
+    ctx_items[2].cb = ctx_toggle_hidden;
 
     overlay_menu_config_t config = {
         .eyebrow    = ctx_title_id[0] ? ctx_title_id : "GAME",
