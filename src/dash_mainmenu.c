@@ -25,7 +25,7 @@ static void dash_shutdown(void *param);
 /* ============================================================
  *  Menu items — drives both the UI and the snapshot
  * ============================================================ */
-static const overlay_menu_item_t menu_items[] = {
+static overlay_menu_item_t menu_items[] = {
     {"System Information",  LV_SYMBOL_SETTINGS,  dash_system_info,    NULL, NULL},
     {"Search Library",      LV_SYMBOL_EYE_OPEN,  dash_search_library, NULL, NULL},
     {"File Manager",        LV_SYMBOL_DIRECTORY, dash_open_file_manager, NULL, NULL},
@@ -45,6 +45,22 @@ static const overlay_menu_item_t menu_items[] = {
 /* ============================================================
  *  Open / close the Start menu
  * ============================================================ */
+static void mainmenu_apply_language(void)
+{
+    menu_items[0].label = dash_tr("menu.system");
+    menu_items[1].label = dash_tr("menu.search");
+    menu_items[2].label = dash_tr("menu.files");
+    menu_items[3].label = dash_tr("menu.updates");
+    menu_items[4].label = dash_tr("menu.rescan");
+    menu_items[5].label = dash_tr("menu.msdash");
+    menu_items[6].label = dash_tr("menu.dvd");
+    menu_items[7].label = dash_tr("menu.utilities");
+    menu_items[8].label = dash_tr("menu.settings");
+    menu_items[9].label = dash_tr("menu.about");
+    menu_items[10].label = dash_tr("menu.reboot");
+    menu_items[11].label = dash_tr("menu.shutdown");
+}
+
 void dash_mainmenu_open(void)
 {
     if (dash_overlay_menu_is_open()) {
@@ -52,7 +68,8 @@ void dash_mainmenu_open(void)
         return;
     }
 
-    static const overlay_menu_config_t config = {
+    mainmenu_apply_language();
+    static overlay_menu_config_t config = {
         .eyebrow    = "SODIUMX",
         .title      = "Main Menu",
         .close_hint = "START " LV_SYMBOL_RIGHT " close",
@@ -60,6 +77,7 @@ void dash_mainmenu_open(void)
         .items      = menu_items,
         .item_count = sizeof(menu_items) / sizeof(menu_items[0]),
     };
+    config.title = dash_tr("menu.title");
     dash_overlay_menu_open(&config);
 }
 

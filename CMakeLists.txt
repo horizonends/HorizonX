@@ -86,6 +86,7 @@ set(SOURCES
     src/dash_theme.c
     src/dash_music.c
     src/dash_parental.c
+    src/dash_lang.c
     src/dash_update.c
     src/dash_https.c
     src/img_sodiumx_glyph.c

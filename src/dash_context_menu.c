@@ -273,17 +273,18 @@ void dash_context_menu_open(int db_id)
     if (!ctx_title[0]) strncpy(ctx_title, "Unknown", sizeof(ctx_title) - 1);
 
     /* Wire up callback (can't be static const because cb_param changes) */
+    ctx_items[0].label = dash_tr("ctx.saves");
     ctx_items[0].cb = ctx_open_backup_browser;
     lv_snprintf(ctx_fav_label, sizeof(ctx_fav_label), "%s",
-                dash_favorites_contains(ctx_launch_path) ? "Remove from Favorites" : "Add to Favorites");
+                dash_favorites_contains(ctx_launch_path) ? dash_tr("ctx.fav_remove") : dash_tr("ctx.fav_add"));
     ctx_items[1].label = ctx_fav_label;
     ctx_items[1].cb = ctx_toggle_favorite;
     lv_snprintf(ctx_hide_label, sizeof(ctx_hide_label), "%s",
-                dash_hidden_contains(ctx_launch_path) ? "Unhide Game" : "Hide Game");
+                dash_hidden_contains(ctx_launch_path) ? dash_tr("ctx.unhide") : dash_tr("ctx.hide"));
     ctx_items[2].label = ctx_hide_label;
     ctx_items[2].cb = ctx_toggle_hidden;
     lv_snprintf(ctx_lock_label, sizeof(ctx_lock_label), "%s",
-                dash_parental_is_locked(ctx_launch_path) ? "Unlock Game" : "Lock Game");
+                dash_parental_is_locked(ctx_launch_path) ? dash_tr("ctx.unlock") : dash_tr("ctx.lock"));
     ctx_items[3].label = ctx_lock_label;
     ctx_items[3].cb = ctx_toggle_lock;
 

@@ -437,7 +437,7 @@ static char test_text_buf[64] = "Hello SodiumX";
 
 static void build_display(lv_obj_t *body)
 {
-    section_header(body, "Display", "How SodiumX renders to your TV.");
+    section_header(body, dash_tr("set.display"), dash_tr("set.display_sub"));
     reset_toggle_rows();
 
     create_text_row(body, "Test field",
@@ -460,8 +460,11 @@ static void build_display(lv_obj_t *body)
         "Unlocks frame rate. May cause tearing.",
         &dash_settings.disable_vsync, false);
 
-    static const char *view_labels[] = { "Rail", "Grid", "List" };
-    create_cycle_row(body, "Library view",
+    static const char *view_labels[3];
+    view_labels[0] = dash_tr("view.rail");
+    view_labels[1] = dash_tr("view.grid");
+    view_labels[2] = dash_tr("view.list");
+    create_cycle_row(body, dash_tr("set.library_view"),
         "Rail stays the default. Grid and list scan a large library faster.",
         &dash_settings.library_view, view_labels, 3, false);
 
@@ -470,10 +473,10 @@ static void build_display(lv_obj_t *body)
     if (theme_count > 12) theme_count = 12;
     for (int i = 0; i < theme_count; i++)
         theme_labels[i] = dash_theme_label(i);
-    create_cycle_row(body, "Theme",
+    create_cycle_row(body, dash_tr("set.theme"),
         "Drop a folder with theme.toml into the HorizonX themes directory.",
         dash_theme_index_ptr(), theme_labels, theme_count, false);
-    create_toggle_row(body, "Custom wallpaper",
+    create_toggle_row(body, dash_tr("set.wallpaper"),
         "Show wallpaper.jpg from the theme folder or the HorizonX data folder.",
         dash_theme_wallpaper_ptr(), false);
 }
@@ -638,12 +641,12 @@ static void on_apply_network(void)
 
 static void build_network(lv_obj_t *body)
 {
-    section_header(body, "Network", "IP configuration and FTP server.");
+    section_header(body, dash_tr("set.network"), "IP configuration and FTP server.");
     reset_toggle_rows();
     net_save_snapshot();
 
     /* FTP Server toggle — runtime start/stop */
-    create_toggle_row_cb(body, "FTP Server",
+    create_toggle_row_cb(body, dash_tr("set.ftp"),
         "Port 21 " LV_SYMBOL_DUMMY " user: xbox " LV_SYMBOL_DUMMY " pass: xbox",
         &dash_settings.ftp_enabled, on_ftp_toggle, true);
 
@@ -731,16 +734,16 @@ static void build_audio(lv_obj_t *body)
 {
     static const char *volume_labels[] = { "0", "25", "50", "75", "100" };
 
-    section_header(body, "Audio", "Sound configuration.");
+    section_header(body, dash_tr("set.audio"), "Sound configuration.");
     reset_toggle_rows();
 
-    create_toggle_row(body, "UI sound effects", NULL,
+    create_toggle_row(body, dash_tr("set.ui_sounds"), NULL,
         &dash_settings.ui_sounds, true);
     ui_volume_choice = volume_to_choice(*dash_music_ui_volume_ptr());
     create_cycle_row(body, "UI volume",
         "Used when UI sound effects are enabled.",
         &ui_volume_choice, volume_labels, 5, false);
-    create_toggle_row_cb(body, "Background Music",
+    create_toggle_row_cb(body, dash_tr("set.music"),
         "Play horizonx.wav from the focused game folder. Off until you enable it.",
         dash_music_enabled_ptr(), on_music_changed, false);
     music_volume_choice = volume_to_choice(*dash_music_volume_ptr());
@@ -766,7 +769,7 @@ static void on_show_hidden_changed(void)
  * ══════════════════════════════════════════════════════════════════ */
 static void build_system(lv_obj_t *body)
 {
-    section_header(body, "System", "Dashboard behavior.");
+    section_header(body, dash_tr("set.system"), "Dashboard behavior.");
     reset_toggle_rows();
 
     /* Default page is a readout for now (cycle needs more work) */
@@ -783,13 +786,22 @@ static void build_system(lv_obj_t *body)
         &dash_settings.auto_launch_dvd, false);
     create_toggle_row(body, "Fahrenheit display", NULL,
         &dash_settings.use_fahrenheit, false);
-    create_toggle_row_cb(body, "Show Hidden Games",
+    create_toggle_row_cb(body, dash_tr("set.hidden"),
         "Include games hidden from the library.",
         dash_hidden_show_hidden_ptr(), on_show_hidden_changed, false);
-    create_text_row(body, "Parental password",
+    create_text_row(body, dash_tr("set.parental"),
         dash_parental_has_password() ? "Enter a new password to replace the current one."
                                      : "Set a password before locking games.",
         dash_parental_password_buf(), dash_parental_password_buf_size(), false);
+
+    static const char *lang_labels[4];
+    int lang_count = dash_lang_count();
+    if (lang_count > 4) lang_count = 4;
+    for (int i = 0; i < lang_count; i++)
+        lang_labels[i] = dash_lang_label(i);
+    create_cycle_row(body, dash_tr("set.language"),
+        dash_tr("set.language_desc"),
+        dash_lang_index_ptr(), lang_labels, lang_count, false);
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -797,7 +809,7 @@ static void build_system(lv_obj_t *body)
  * ══════════════════════════════════════════════════════════════════ */
 static void build_backup(lv_obj_t *body)
 {
-    section_header(body, "Save Backup", "Back up game saves to a remote server.");
+    section_header(body, dash_tr("set.backup"), "Back up game saves to a remote server.");
     reset_toggle_rows();
 
     if (dash_settings.backup_server[0])
@@ -909,6 +921,7 @@ static void settings_on_close(void)
     dash_music_save();
     dash_music_apply_settings();
     dash_parental_commit_password();
+    dash_lang_save();
     dash_statusbar_refresh();
     dash_scroller_apply_view();
     dash_theme_apply();
