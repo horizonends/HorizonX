@@ -31,6 +31,9 @@ void dash_scroller_restore_focus(void);
 int dash_scroller_get_selected_index(void);
 int dash_scroller_get_page_count();
 const char *dash_scroller_get_current_title(void);
+void dash_scroller_search_open(void);
+void dash_scroller_search_clear(void);
+bool dash_scroller_search_active(void);
 #ifdef __cplusplus
 }
 #endif

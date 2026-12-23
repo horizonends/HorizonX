@@ -13,6 +13,7 @@ static void dash_utilities(void *param);
 static void dash_settings_page(void *param);
 static void dash_settings_new(void *param);
 static void dash_rescan_library(void *param);
+static void dash_search_library(void *param);
 static void dash_launch_msdash(void *param);
 static void dash_launch_dvd(void *param);
 static void dash_open_about(void *param);
@@ -24,6 +25,7 @@ static void dash_shutdown(void *param);
  * ============================================================ */
 static const overlay_menu_item_t menu_items[] = {
     {"System Information",  LV_SYMBOL_SETTINGS,  dash_system_info,    NULL, NULL},
+    {"Search Library",      LV_SYMBOL_EYE_OPEN,  dash_search_library, NULL, NULL},
     {"Rescan Library",      LV_SYMBOL_REFRESH,   dash_rescan_library, NULL, NULL},
     {"Launch MS Dashboard", LV_SYMBOL_RIGHT,     dash_launch_msdash,  NULL, "Accept \"Launch MS Dashboard\""},
     {"Launch DVD",          LV_SYMBOL_AUDIO,     dash_launch_dvd,     NULL, "Accept \"Launch DVD\""},
@@ -137,6 +139,13 @@ static void dash_rebuild_database(void *param)
 {
     (void)param;
     db_command_with_callback(SQL_TITLE_DELETE_ENTRIES, NULL, NULL);
+}
+
+static void dash_search_library(void *param)
+{
+    (void)param;
+    dash_overlay_menu_close();
+    dash_scroller_search_open();
 }
 
 /* ── Rescan library ── */
