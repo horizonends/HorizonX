@@ -38,7 +38,7 @@ static int perf_snapshot_cb(char *buf, int size)
 {
     const dash_perf_t *p = &perf_snapshot;
 
-    return lv_snprintf(buf, size,
+    return dash_snapshot_printf(buf, size,
         "[perf]\n"
         "fps=%u\n"
         "frame_avg_ms=%u\n"
