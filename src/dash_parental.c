@@ -14,6 +14,7 @@ static char password_hash[65];
 static char password_buf[PARENTAL_PASS_MAX];
 static char challenge_buf[PARENTAL_PASS_MAX];
 static void (*challenge_ok)(void);
+static void (*setup_saved)(void);
 static bool launch_pass;
 
 static int hash_cb(void *param, int argc, char **argv, char **azColName)
@@ -69,15 +70,6 @@ static void hash_password(const char *password, char *out_hex)
     out_hex[64] = '\0';
 }
 
-static void pref_set(const char *key, const char *value)
-{
-    char cmd[SQL_MAX_COMMAND_LEN];
-    lv_snprintf(cmd, sizeof(cmd),
-                "INSERT OR REPLACE INTO horizonx_prefs (key, value) VALUES (\"%s\", \"%s\")",
-                key, value ? value : "");
-    db_command_with_callback(cmd, NULL, NULL);
-}
-
 static void show_message(const char *text)
 {
     lv_obj_t *window = container_open();
@@ -91,7 +83,7 @@ static void challenge_done(void)
 {
     char hex[65];
     hash_password(challenge_buf, hex);
-    challenge_buf[0] = '\0';
+    memset(challenge_buf, 0, sizeof(challenge_buf));
     if (password_hash[0] == '\0' || strcmp(hex, password_hash) != 0)
     {
         challenge_ok = NULL;
@@ -163,30 +155,23 @@ void dash_parental_toggle(const char *launch_path)
     db_command_with_callback(cmd, NULL, NULL);
 }
 
-void dash_parental_set_password(const char *password)
+static void setup_done(void)
 {
-    if (password == NULL || password[0] == '\0')
-        return;
-    hash_password(password, password_hash);
-    pref_set("parental_hash", password_hash);
+    void (*saved)(void) = setup_saved;
+    setup_saved = NULL;
+    if (!password_buf[0]) return;
+    hash_password(password_buf, password_hash);
+    memset(password_buf, 0, sizeof(password_buf));
+    db_insert("INSERT OR REPLACE INTO horizonx_prefs (key, value) VALUES ('parental_hash', ?)",
+              1, "%s", password_hash);
+    if (saved) saved();
 }
 
-char *dash_parental_password_buf(void)
+void dash_parental_setup(void (*on_saved)(void))
 {
-    return password_buf;
-}
-
-int dash_parental_password_buf_size(void)
-{
-    return (int)sizeof(password_buf);
-}
-
-void dash_parental_commit_password(void)
-{
-    if (password_buf[0] == '\0')
-        return;
-    dash_parental_set_password(password_buf);
-    password_buf[0] = '\0';
+    if (dash_keyboard_is_open()) return;
+    setup_saved = on_saved;
+    dash_keyboard_open(password_buf, sizeof(password_buf), DASH_KB_MODE_PASSWORD, setup_done);
 }
 
 bool dash_parental_consume_launch_pass(void)
@@ -198,9 +183,9 @@ bool dash_parental_consume_launch_pass(void)
 
 void dash_parental_challenge(void (*on_ok)(void))
 {
+    if (dash_keyboard_is_open()) return;
     challenge_ok = on_ok;
-    challenge_buf[0] = '\0';
-    dash_keyboard_open(challenge_buf, sizeof(challenge_buf), DASH_KB_MODE_FULL, challenge_done);
+    dash_keyboard_open(challenge_buf, sizeof(challenge_buf), DASH_KB_MODE_PASSWORD, challenge_done);
 }
 
 static void (*settings_open_cb)(void);

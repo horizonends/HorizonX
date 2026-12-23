@@ -221,14 +221,6 @@ static void ctx_lock_after_password(void)
         dash_parental_toggle(ctx_launch_path);
 }
 
-static void ctx_set_password_then_lock(void)
-{
-    dash_parental_set_password(dash_parental_password_buf());
-    dash_parental_password_buf()[0] = '\0';
-    if (ctx_launch_path[0] && dash_parental_has_password())
-        dash_parental_toggle(ctx_launch_path);
-}
-
 static void ctx_toggle_lock(void *param)
 {
     (void)param;
@@ -245,10 +237,7 @@ static void ctx_toggle_lock(void *param)
 
     if (!dash_parental_has_password())
     {
-        dash_parental_password_buf()[0] = '\0';
-        dash_keyboard_open(dash_parental_password_buf(),
-                           dash_parental_password_buf_size(),
-                           DASH_KB_MODE_FULL, ctx_set_password_then_lock);
+        dash_parental_setup(ctx_lock_after_password);
         return;
     }
 
