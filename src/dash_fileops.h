@@ -28,6 +28,7 @@ bool dash_fs_copy(const char *src, const char *dst);
 bool dash_fs_move(const char *src, const char *dst);
 bool dash_fs_delete(const char *path);
 bool dash_fs_mkdir(const char *path);
+bool dash_fs_running_path(char *out, size_t out_len);
 bool dash_fs_rename(const char *path, const char *new_name, char *out_path, size_t out_len);
 
 #ifdef __cplusplus

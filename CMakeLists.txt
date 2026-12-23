@@ -83,6 +83,8 @@ set(SOURCES
     src/dash_prerender.c
     src/dash_favorites.c
     src/dash_hidden.c
+    src/dash_update.c
+    src/dash_https.c
     src/img_sodiumx_glyph.c
     src/img_sodiumx_wordmark.c
     src/img_start_menu_pill.c
@@ -123,7 +125,11 @@ elseif(WIN32)
     list(APPEND SOURCES src/lvgl_drivers/video/sdl/lv_sdl_disp.c)
     list(APPEND SOURCES src/platform/win32/platform.c)
 endif()
-add_executable(SodiumX ${SOURCES})
+include_directories(src/libs/bearssl/inc src/libs/bearssl/src)
+file(GLOB_RECURSE BEARSSL_SOURCES src/libs/bearssl/src/*.c)
+list(FILTER BEARSSL_SOURCES EXCLUDE REGEX "(aes_x86ni|aes_pwr8|chacha20_sse2|ghash_pclmul|ghash_pwr8)")
+add_executable(SodiumX ${SOURCES} ${BEARSSL_SOURCES})
+target_compile_definitions(SodiumX PRIVATE BR_AES_X86NI=0 BR_SSE2=0 BR_POWER8=0)
 
 target_compile_options(SodiumX PUBLIC -Wall -Wextra)
 target_compile_definitions(SodiumX PUBLIC "-DLVGL_USE_CUSTOM_KEYBOARD_MAP" "-DDASH_FONT_SPACE_GROTESK")

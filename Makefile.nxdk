@@ -48,6 +48,9 @@ SRCS += \
     $(CURDIR)/src/dash_prerender.c \
     $(CURDIR)/src/dash_favorites.c \
     $(CURDIR)/src/dash_hidden.c \
+    $(CURDIR)/src/dash_update.c \
+    $(CURDIR)/src/dash_https.c \
+    $(CURDIR)/src/dash_sysrng.c \
     $(CURDIR)/src/img_sodiumx_glyph.c \
     $(CURDIR)/src/img_sodiumx_wordmark.c \
     $(CURDIR)/src/img_start_menu_pill.c \
@@ -94,6 +97,10 @@ SRCS += \
 
 CFLAGS += \
     -I$(CURDIR)/src \
+    -I$(CURDIR)/src/libs/bearssl/inc \
+    -I$(CURDIR)/src/libs/bearssl/src \
+    -DBR_AES_X86NI=0 -DBR_SSE2=0 -DBR_POWER8=0 \
+    -DBR_MSC=0 -DBR_RDRAND=0 -DBR_USE_WIN32_RAND=0 -DBR_USE_WIN32_TIME=0 \
     -I$(CURDIR)/src/libs \
     -I$(CURDIR)/src/fonts \
     -DLV_LVGL_H_INCLUDE_SIMPLE -DLV_CONF_PATH=$(LV_CONF_PATH) \
@@ -153,6 +160,24 @@ SRCS += $(shell find -L $(LVGL_DIR)/src/font -name \*.c)
 SRCS += $(shell find -L $(LVGL_DIR)/src/hal -name \*.c)
 SRCS += $(shell find -L $(LVGL_DIR)/src/misc -name \*.c)
 SRCS += $(shell find -L $(LVGL_DIR)/src/widgets -name \*.c)
+
+BEARSSL_SRCS = $(filter-out \
+    $(CURDIR)/src/libs/bearssl/src/hash/ghash_pclmul.c \
+    $(CURDIR)/src/libs/bearssl/src/hash/ghash_pwr8.c \
+    $(CURDIR)/src/libs/bearssl/src/symcipher/aes_pwr8.c \
+    $(CURDIR)/src/libs/bearssl/src/symcipher/aes_pwr8_cbcdec.c \
+    $(CURDIR)/src/libs/bearssl/src/symcipher/aes_pwr8_cbcenc.c \
+    $(CURDIR)/src/libs/bearssl/src/symcipher/aes_pwr8_ctr.c \
+    $(CURDIR)/src/libs/bearssl/src/symcipher/aes_pwr8_ctrcbc.c \
+    $(CURDIR)/src/libs/bearssl/src/symcipher/aes_x86ni.c \
+    $(CURDIR)/src/libs/bearssl/src/symcipher/aes_x86ni_cbcdec.c \
+    $(CURDIR)/src/libs/bearssl/src/symcipher/aes_x86ni_cbcenc.c \
+    $(CURDIR)/src/libs/bearssl/src/symcipher/aes_x86ni_ctr.c \
+    $(CURDIR)/src/libs/bearssl/src/symcipher/aes_x86ni_ctrcbc.c \
+    $(CURDIR)/src/libs/bearssl/src/symcipher/chacha20_sse2.c \
+    $(CURDIR)/src/libs/bearssl/src/rand/sysrng.c, \
+    $(shell find -L $(CURDIR)/src/libs/bearssl/src -name '*.c'))
+SRCS += $(BEARSSL_SRCS)
 
 include $(NXDK_DIR)/Makefile
 

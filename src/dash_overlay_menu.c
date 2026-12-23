@@ -12,6 +12,7 @@ static overlay_menu_config_t cfg;
 static lv_obj_t *overlay;
 static lv_obj_t *card;
 static lv_obj_t *item_objs[OVERLAY_MENU_MAX_ITEMS];
+static lv_obj_t *item_list;
 static int selected = 0;
 
 /* ── Highlight ── */
@@ -28,6 +29,7 @@ static void highlight_item(int index)
         lv_obj_add_style(item_objs[index], &overlay_item_focused_style, LV_PART_MAIN);
         dash_anim_x(item_objs[index],
                      lv_obj_get_style_translate_x(item_objs[index], LV_PART_MAIN), 4, 200);
+        lv_obj_scroll_to_view(item_objs[index], LV_ANIM_ON);
     }
 }
 
@@ -167,7 +169,10 @@ void dash_overlay_menu_open(const overlay_menu_config_t *config)
     lv_obj_set_style_radius(list, 0, LV_PART_MAIN);
     lv_obj_set_layout(list, LV_LAYOUT_FLEX);
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
-    lv_obj_clear_flag(list, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(list, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_set_style_max_height(list, lv_obj_get_height(lv_scr_act()) - 140, LV_PART_MAIN);
+    item_list = list;
 
     for (int i = 0; i < cfg.item_count; i++) {
         lv_obj_t *row = lv_obj_create(list);
