@@ -125,6 +125,7 @@ static char ctx_title_id[16];
 static char ctx_launch_path[DASH_MAX_PATH];
 static char ctx_fav_label[32];
 static char ctx_hide_label[24];
+static char ctx_lock_label[24];
 
 /* ── Backup browser state ── */
 static lv_obj_t *backup_status_lbl = NULL;
@@ -171,11 +172,13 @@ static int ctx_db_callback(void *param, int argc, char **argv, char **azColName)
 static void ctx_open_backup_browser(void *param);
 static void ctx_toggle_favorite(void *param);
 static void ctx_toggle_hidden(void *param);
+static void ctx_toggle_lock(void *param);
 
 static overlay_menu_item_t ctx_items[] = {
     {"Manage Save Backups", LV_SYMBOL_UPLOAD, NULL, NULL, NULL},
     {"Add to Favorites", LV_SYMBOL_OK, NULL, NULL, NULL},
     {"Hide Game", LV_SYMBOL_EYE_CLOSE, NULL, NULL, NULL},
+    {"Lock Game", LV_SYMBOL_SETTINGS, NULL, NULL, NULL},
 };
 
 static void ctx_toggle_favorite(void *param)
@@ -212,6 +215,46 @@ static void ctx_toggle_hidden(void *param)
     ctx_reload_library_pages();
 }
 
+static void ctx_lock_after_password(void)
+{
+    if (ctx_launch_path[0])
+        dash_parental_toggle(ctx_launch_path);
+}
+
+static void ctx_set_password_then_lock(void)
+{
+    dash_parental_set_password(dash_parental_password_buf());
+    dash_parental_password_buf()[0] = '\0';
+    if (ctx_launch_path[0] && dash_parental_has_password())
+        dash_parental_toggle(ctx_launch_path);
+}
+
+static void ctx_toggle_lock(void *param)
+{
+    (void)param;
+    dash_overlay_menu_close();
+    if (ctx_launch_path[0] == '\0')
+        return;
+
+    if (dash_parental_is_locked(ctx_launch_path))
+    {
+        /* Unlocking a title always asks for the password. */
+        dash_parental_challenge(ctx_lock_after_password);
+        return;
+    }
+
+    if (!dash_parental_has_password())
+    {
+        dash_parental_password_buf()[0] = '\0';
+        dash_keyboard_open(dash_parental_password_buf(),
+                           dash_parental_password_buf_size(),
+                           DASH_KB_MODE_FULL, ctx_set_password_then_lock);
+        return;
+    }
+
+    dash_parental_toggle(ctx_launch_path);
+}
+
 void dash_context_menu_open(int db_id)
 {
     if (dash_overlay_menu_is_open()) {
@@ -239,6 +282,10 @@ void dash_context_menu_open(int db_id)
                 dash_hidden_contains(ctx_launch_path) ? "Unhide Game" : "Hide Game");
     ctx_items[2].label = ctx_hide_label;
     ctx_items[2].cb = ctx_toggle_hidden;
+    lv_snprintf(ctx_lock_label, sizeof(ctx_lock_label), "%s",
+                dash_parental_is_locked(ctx_launch_path) ? "Unlock Game" : "Lock Game");
+    ctx_items[3].label = ctx_lock_label;
+    ctx_items[3].cb = ctx_toggle_lock;
 
     overlay_menu_config_t config = {
         .eyebrow    = ctx_title_id[0] ? ctx_title_id : "GAME",

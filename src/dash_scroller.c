@@ -532,6 +532,30 @@ static int get_launch_path_callback(void *param, int argc, char **argv, char **a
     return 0;
 }
 
+static int parental_pending_db = -1;
+
+static void dash_scroller_launch_unlocked(void)
+{
+    char cmd[SQL_MAX_COMMAND_LEN];
+    char time_str[20];
+    if (parental_pending_db < 0)
+        return;
+    lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_GET_LAUNCH_PATH, parental_pending_db);
+    db_command_with_callback(cmd, get_launch_path_callback, NULL);
+    if (!dash_launcher_is_launchable(dash_launch_path))
+    {
+        parental_pending_db = -1;
+        return;
+    }
+    dash_parental_allow_next_launch();
+    platform_get_iso8601_time(time_str);
+    lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_SET_LAST_LAUNCH_DATETIME, time_str, parental_pending_db);
+    parental_pending_db = -1;
+    db_command_with_callback(cmd, NULL, NULL);
+    dash_music_stop();
+    lv_set_quit(LV_QUIT_OTHER);
+}
+
 /* Fetch developer/year for the meta subtitle */
 static char meta_sub_buf[256];
 static int meta_info_callback(void *param, int argc, char **argv, char **azColName)
@@ -1026,6 +1050,13 @@ static void item_selection_callback(lv_event_t *event)
 
             if (dash_launcher_is_launchable(dash_launch_path))
             {
+                if (dash_parental_is_locked(dash_launch_path) &&
+                    !dash_parental_consume_launch_pass())
+                {
+                    parental_pending_db = t->db_id;
+                    dash_parental_challenge(dash_scroller_launch_unlocked);
+                    return;
+                }
                 platform_get_iso8601_time(time_str);
                 lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_SET_LAST_LAUNCH_DATETIME, time_str, t->db_id);
                 db_command_with_callback(cmd, NULL, NULL);
