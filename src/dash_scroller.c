@@ -26,6 +26,11 @@ static lv_obj_t *dots_container;
 /* Empty page label — created once, shown/hidden as needed */
 static lv_obj_t *empty_page_label;
 
+/* Library title search. Empty query shows the full page. */
+#define DASH_SEARCH_QUERY_LEN 64
+static char search_query[DASH_SEARCH_QUERY_LEN];
+static lv_obj_t *search_status_label;
+
 /* Pre-rendered tile shadows — assembled at runtime from 9-slice pieces */
 static lv_img_dsc_t shadow_unfocused_img;
 static lv_img_dsc_t shadow_focused_img;
@@ -808,6 +813,13 @@ static void item_selection_callback(lv_event_t *event)
             dash_tab_bar_enter_nav(page_current);
             return;
         }
+        else if (key == LV_KEY_ESC)
+        {
+            /* B clears an active title search and restores the full page. */
+            if (search_query[0])
+                dash_scroller_search_clear();
+            return;
+        }
         else
         {
             return;
@@ -838,6 +850,117 @@ static void item_selection_callback(lv_event_t *event)
             }
         }
     }
+}
+
+static char dash_ascii_tolower(char c)
+{
+    if (c >= 'A' && c <= 'Z')
+        return (char)(c - 'A' + 'a');
+    return c;
+}
+
+static bool dash_title_matches_search(const char *title)
+{
+    if (search_query[0] == '\0')
+        return true;
+    if (title == NULL)
+        return false;
+
+    for (const char *hay = title; *hay; hay++)
+    {
+        const char *a = hay;
+        const char *b = search_query;
+        while (*a && *b && dash_ascii_tolower(*a) == dash_ascii_tolower(*b))
+        {
+            a++;
+            b++;
+        }
+        if (*b == '\0')
+            return true;
+    }
+    return false;
+}
+
+static void dash_scroller_search_update_status(void)
+{
+    if (search_status_label == NULL)
+        return;
+    if (search_query[0])
+    {
+        lv_label_set_text_fmt(search_status_label, "Search: %s", search_query);
+        lv_obj_clear_flag(search_status_label, LV_OBJ_FLAG_HIDDEN);
+    }
+    else
+    {
+        lv_obj_add_flag(search_status_label, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void dash_scroller_show_empty(void)
+{
+    if (rail_wrap == NULL)
+        return;
+    if (!empty_page_label)
+    {
+        empty_page_label = lv_label_create(rail_wrap);
+        lv_obj_set_style_text_font(empty_page_label, &dash_font_ui_16, LV_PART_MAIN);
+        lv_obj_set_style_text_color(empty_page_label, EF_FG_MUTED, LV_PART_MAIN);
+        lv_obj_center(empty_page_label);
+    }
+    if (search_query[0])
+        lv_label_set_text_fmt(empty_page_label, "No matches for \"%s\"", search_query);
+    else if (parsers[page_current])
+        lv_label_set_text_fmt(empty_page_label, "No content in %s", parsers[page_current]->page_title);
+    else
+        lv_label_set_text(empty_page_label, "No content");
+    lv_obj_clear_flag(empty_page_label, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void dash_scroller_search_refresh(void)
+{
+    int cnt = dash_scroller_get_page_count();
+    dash_scroller_search_update_status();
+    for (int i = 0; i < cnt; i++)
+    {
+        const char *name = dash_scroller_get_title(i);
+        if (name)
+            dash_scroller_reload_page(name);
+    }
+}
+
+static void dash_scroller_search_confirmed(void)
+{
+    /* Trim surrounding spaces so a blank confirm clears the filter. */
+    char *start = search_query;
+    while (*start == ' ')
+        start++;
+    if (start != search_query)
+        memmove(search_query, start, strlen(start) + 1);
+    size_t len = strlen(search_query);
+    while (len > 0 && search_query[len - 1] == ' ')
+        search_query[--len] = '\0';
+    dash_scroller_search_refresh();
+}
+
+void dash_scroller_search_open(void)
+{
+    if (dash_keyboard_is_open())
+        return;
+    dash_keyboard_open(search_query, sizeof(search_query), DASH_KB_MODE_FULL,
+                       dash_scroller_search_confirmed);
+}
+
+void dash_scroller_search_clear(void)
+{
+    if (search_query[0] == '\0')
+        return;
+    search_query[0] = '\0';
+    dash_scroller_search_refresh();
+}
+
+bool dash_scroller_search_active(void)
+{
+    return search_query[0] != '\0';
 }
 
 static void item_deletion_callback(lv_event_t *event)
@@ -891,6 +1014,12 @@ static int item_scan_callback(void *param, int argc, char **argv, char **azColNa
 
     strncpy(item->id, argv[0], sizeof(item->id) - 1);
     strncpy(item->title, argv[1], sizeof(item->title) - 1);
+
+    if (!dash_title_matches_search(item->title))
+    {
+        lv_mem_free(item);
+        return 0;
+    }
 
     if (strlen(argv[2]) <= 3)
     {
@@ -1157,7 +1286,13 @@ static int db_scan_thread_f(void *param)
         dash_focus_change(first_tile);
         rail_update_focus(false);
     }
-    else if (child_cnt > 1 && active_child_cnt <= 1)
+    else if (p->scroller == rail && child_cnt <= 1)
+    {
+        selected_index = 0;
+        dash_scroller_show_empty();
+        dash_focus_change(lv_obj_get_child(p->scroller, 0));
+    }
+    else if (!search_query[0] && child_cnt > 1 && active_child_cnt <= 1)
     {
         /* Active page is empty but this page has content — auto-switch */
         dash_printf(LEVEL_TRACE, "[SCAN] Auto-switching to page '%s' (active page empty)\n", p->page_title);
@@ -1311,15 +1446,7 @@ void dash_scroller_set_page()
         dash_printf(LEVEL_TRACE, "[PAGE] No items (only null item), selected_index=0\n");
 
         /* Show empty page message */
-        if (!empty_page_label)
-        {
-            empty_page_label = lv_label_create(rail_wrap);
-            lv_obj_set_style_text_font(empty_page_label, &dash_font_ui_16, LV_PART_MAIN);
-            lv_obj_set_style_text_color(empty_page_label, EF_FG_MUTED, LV_PART_MAIN);
-            lv_obj_center(empty_page_label);
-        }
-        lv_label_set_text_fmt(empty_page_label, "No content in %s", parsers[page_current]->page_title);
-        lv_obj_clear_flag(empty_page_label, LV_OBJ_FLAG_HIDDEN);
+        dash_scroller_show_empty();
     }
     else
     {
@@ -1404,6 +1531,13 @@ void dash_scroller_init()
     lv_obj_set_style_pad_all(rail_wrap, 0, LV_PART_MAIN);
     lv_obj_set_style_radius(rail_wrap, 0, LV_PART_MAIN);
     lv_obj_clear_flag(rail_wrap, LV_OBJ_FLAG_SCROLLABLE);
+
+    search_query[0] = '\0';
+    search_status_label = lv_label_create(lv_scr_act());
+    lv_obj_set_style_text_font(search_status_label, &dash_font_ui_16, LV_PART_MAIN);
+    lv_obj_set_style_text_color(search_status_label, EF_FG_MUTED, LV_PART_MAIN);
+    lv_obj_align(search_status_label, LV_ALIGN_TOP_MID, 0, 112);
+    lv_obj_add_flag(search_status_label, LV_OBJ_FLAG_HIDDEN);
 
     /* Indicator dots container — centered below the rail area */
     dots_container = lv_obj_create(lv_scr_act());
@@ -1771,6 +1905,7 @@ static int scroller_snapshot(char *buf, int size)
                     page + 1, page_count, page_name ? page_name : "?");
     pos += snprintf(buf + pos, size - pos, "selected=%d/%d\n", sel, total);
     pos += snprintf(buf + pos, size - pos, "title=\"%s\"\n", focused ? focused : "");
+    pos += snprintf(buf + pos, size - pos, "search=\"%s\"\n", search_query);
 
     /* List nearby tiles for context */
     if (rail) {
