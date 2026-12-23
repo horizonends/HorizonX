@@ -18,6 +18,7 @@ static uint8_t lang_index;
 static const lang_row_t lang_rows[] = {
     { "menu.system", { "System Information", "Informations systeme", "Systeminformationen", "Informacion del sistema" } },
     { "menu.search", { "Search Library", "Rechercher la bibliotheque", "Bibliothek suchen", "Buscar en la biblioteca" } },
+    { "menu.random", { "Random Game", "Jeu au hasard", "Zufallsspiel", "Juego al azar" } },
     { "menu.files", { "File Manager", "Gestionnaire de fichiers", "Dateimanager", "Administrador de archivos" } },
     { "menu.updates", { "Check for Updates", "Verifier les mises a jour", "Nach Updates suchen", "Buscar actualizaciones" } },
     { "menu.rescan", { "Rescan Library", "Rescanner la bibliotheque", "Bibliothek neu einlesen", "Volver a escanear" } },
@@ -55,6 +56,8 @@ static const lang_row_t lang_rows[] = {
     { "view.rail", { "Rail", "Rail", "Leiste", "Carril" } },
     { "view.grid", { "Grid", "Grille", "Raster", "Cuadricula" } },
     { "view.list", { "List", "Liste", "Liste", "Lista" } },
+    { "random.launch", { "Launch", "Lancer", "Starten", "Iniciar" } },
+    { "random.empty", { "No games available to pick.", "Aucun jeu disponible.", "Keine Spiele verfugbar.", "No hay juegos disponibles." } },
 };
 
 
