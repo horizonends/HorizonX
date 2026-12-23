@@ -138,6 +138,18 @@ static void parental_launch_continue(void)
 void dash_launcher_go(const char *selected_path)
 {
     static const char *no_meta = "No Meta-Data";
+    char smb_err[96];
+
+    if (dash_smb_is_cache_path(selected_path) &&
+        !dash_smb_prepare_launch(selected_path, smb_err, sizeof(smb_err)))
+    {
+        lv_obj_t *window = container_open();
+        lv_obj_t *label = lv_label_create(window);
+        lv_label_set_text(label, smb_err[0] ? smb_err : "Could not open the network game.");
+        lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(label, 480);
+        return;
+    }
 
     if (dash_parental_is_locked(selected_path) && !dash_parental_consume_launch_pass())
     {
