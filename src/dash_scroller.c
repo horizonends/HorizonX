@@ -1332,6 +1332,18 @@ static int item_scan_callback(void *param, int argc, char **argv, char **azColNa
     return 0;
 }
 
+
+static int cover_title_id_cb(void *param, int argc, char **argv, char **azColName)
+{
+    (void)azColName;
+    if (argc > 0 && argv && argv[0] && param)
+    {
+        strncpy((char *)param, argv[0], MAX_META_LEN - 1);
+        ((char *)param)[MAX_META_LEN - 1] = '\0';
+    }
+    return 0;
+}
+
 static void item_scan_add(lv_obj_t *scroller, item_strings_callback_t *item_cb)
 {
     item_strings_t *item = item_cb->head;
@@ -1384,9 +1396,19 @@ static void item_scan_add(lv_obj_t *scroller, item_strings_callback_t *item_cb)
             bool has_art = false;
             if (sep)
             {
+                char cached[DASH_MAX_PATH];
+                char title_id[16];
                 strcpy(sep + 1, DASH_GAME_THUMBNAIL);
                 DWORD attr = GetFileAttributes(thumb_check);
                 has_art = (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
+                if (!has_art)
+                {
+                    title_id[0] = '\0';
+                    /* title id is resolved later; a cached cover still counts as art */
+                    if (dash_cover_find_cached(item->launch_path, NULL, cached, sizeof(cached)))
+                        has_art = true;
+                    (void)title_id;
+                }
             }
             /* Title label: shown on the rail when art is missing, and always in list view. */
             lv_obj_t *title_lbl = lv_label_create(tile);
@@ -1469,8 +1491,12 @@ static void item_scan_add(lv_obj_t *scroller, item_strings_callback_t *item_cb)
         lv_obj_t *item_container = item->item_container;
         title_t *t = item_container->user_data;
 
-        strcpy(thumb_path, item->launch_path);
+        char launch_copy[DASH_MAX_PATH];
+        strncpy(launch_copy, item->launch_path, sizeof(launch_copy) - 1);
+        launch_copy[sizeof(launch_copy) - 1] = '\0';
+        strcpy(thumb_path, launch_copy);
         lv_mem_free(item->launch_path);
+        item->launch_path = NULL;
         char *b = strrchr(thumb_path, DASH_PATH_SEPARATOR);
         if (b == NULL) { item = item->next; continue; }
         strcpy(&b[1], DASH_GAME_THUMBNAIL);
@@ -1478,8 +1504,25 @@ static void item_scan_add(lv_obj_t *scroller, item_strings_callback_t *item_cb)
         DWORD fileAttributes = GetFileAttributes(thumb_path);
         if (fileAttributes == INVALID_FILE_ATTRIBUTES || (fileAttributes & FILE_ATTRIBUTE_DIRECTORY))
         {
-            item = item->next;
-            continue;
+            char cached[DASH_MAX_PATH];
+            char title_id[MAX_META_LEN];
+            char cmd[SQL_MAX_COMMAND_LEN];
+            title_id[0] = '\0';
+            lv_snprintf(cmd, sizeof(cmd),
+                        "SELECT %s FROM %s WHERE %s = %s",
+                        SQL_TITLE_TITLE_ID, SQL_TITLES_NAME, SQL_TITLE_DB_ID, item->id);
+            db_command_with_callback(cmd, cover_title_id_cb, title_id);
+            if (dash_cover_find_cached(launch_copy, title_id, cached, sizeof(cached)))
+            {
+                strncpy(thumb_path, cached, DASH_MAX_PATH - 1);
+                thumb_path[DASH_MAX_PATH - 1] = '\0';
+            }
+            else
+            {
+                dash_cover_request(atoi(item->id), launch_copy, title_id);
+                item = item->next;
+                continue;
+            }
         }
 
         jpg_info_t *jpg_info = lv_mem_alloc(sizeof(jpg_info_t));
@@ -2306,3 +2349,40 @@ void dash_scroller_snapshot_register(void)
 {
     dash_snapshot_register(scroller_snapshot);
 }
+
+void dash_scroller_apply_thumbnail(int db_id, const char *thumb_path)
+{
+    int page;
+    if (thumb_path == NULL || thumb_path[0] == '\0')
+        return;
+    lvgl_getlock();
+    for (page = 0; page < DASH_MAX_PAGES; page++)
+    {
+        lv_obj_t *scroller;
+        uint32_t i, count;
+        if (parsers[page] == NULL || parsers[page]->scroller == NULL)
+            continue;
+        scroller = parsers[page]->scroller;
+        count = lv_obj_get_child_cnt(scroller);
+        for (i = 0; i < count; i++)
+        {
+            lv_obj_t *tile = lv_obj_get_child(scroller, i);
+            title_t *t = tile ? tile->user_data : NULL;
+            jpg_info_t *jpg_info;
+            if (t == NULL || t->db_id != db_id || t->jpg_info != NULL)
+                continue;
+            jpg_info = lv_mem_alloc(sizeof(jpg_info_t));
+            if (jpg_info == NULL)
+                continue;
+            lv_memset(jpg_info, 0, sizeof(jpg_info_t));
+            jpg_info->thumb_path = lv_strdup(thumb_path);
+            t->jpg_info = jpg_info;
+            if (t->title_lbl)
+                lv_obj_add_flag(t->title_lbl, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_event_cb(tile, update_thumbnail_callback, LV_EVENT_DRAW_MAIN_END, NULL);
+            lv_obj_invalidate(tile);
+        }
+    }
+    lvgl_removelock();
+}
+

@@ -35,6 +35,7 @@ void dash_scroller_search_open(void);
 void dash_scroller_search_clear(void);
 bool dash_scroller_search_active(void);
 void dash_scroller_apply_view(void);
+void dash_scroller_apply_thumbnail(int db_id, const char *thumb_path);
 #ifdef __cplusplus
 }
 #endif
