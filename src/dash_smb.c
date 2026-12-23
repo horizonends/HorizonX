@@ -38,7 +38,7 @@
 #define smb_send send
 #endif
 
-#define SMB_BUF_SIZE 64
+#define SMB_BUF_SIZE DASH_SMB_BUF_SIZE
 #define SMB_TIMEOUT_SEC 4
 #define SMB_MAX_PACKET 4356
 #define SMB_CACHE_NAME "smb"
@@ -104,24 +104,19 @@ static void pref_load(const char *key, char *dst)
     db_command_with_callback(cmd, pref_cb, dst);
 }
 
-static void pref_save(const char *key, const char *value)
+static bool pref_save(const char *key, const char *value)
 {
-    char cmd[SQL_MAX_COMMAND_LEN];
-    char escaped[SMB_BUF_SIZE * 2];
-    size_t n = 0;
-    if (value == NULL)
-        value = "";
-    for (const char *p = value; *p && n + 2 < sizeof(escaped); p++)
+    char previous[SMB_BUF_SIZE];
+    pref_load(key, previous);
+    bool changed = strcmp(previous, value) != 0;
+    memset(previous, 0, sizeof(previous));
+    if (changed)
     {
-        if (*p == '"')
-            escaped[n++] = '"';
-        escaped[n++] = *p;
+        /* Bound values stay out of the SQL diagnostic log. */
+        db_insert("INSERT OR REPLACE INTO horizonx_prefs (key, value) VALUES (?, ?)",
+                  2, "%s,%s", key, value);
     }
-    escaped[n] = '\0';
-    lv_snprintf(cmd, sizeof(cmd),
-                "INSERT OR REPLACE INTO horizonx_prefs (key, value) VALUES (\"%s\", \"%s\")",
-                key, escaped);
-    db_command_with_callback(cmd, NULL, NULL);
+    return changed;
 }
 
 void dash_smb_init(void)
@@ -139,12 +134,13 @@ void dash_smb_init(void)
     set_status("");
 }
 
-void dash_smb_save(void)
+bool dash_smb_save(void)
 {
-    pref_save("smb_server", smb_server);
-    pref_save("smb_share", smb_share);
-    pref_save("smb_user", smb_user);
-    pref_save("smb_password", smb_password);
+    bool changed = pref_save("smb_server", smb_server);
+    changed |= pref_save("smb_share", smb_share);
+    changed |= pref_save("smb_user", smb_user);
+    changed |= pref_save("smb_password", smb_password);
+    return changed;
 }
 
 char *dash_smb_server_buf(void) { return smb_server; }
@@ -1071,50 +1067,18 @@ static void ensure_dir(const char *path)
 #endif
 }
 
-static void sql_escape(char *dst, size_t dst_len, const char *src)
-{
-    size_t n = 0;
-    for (; *src && n + 2 < dst_len; src++)
-    {
-        if (*src == '"')
-            dst[n++] = '"';
-        dst[n++] = *src;
-    }
-    dst[n] = '\0';
-}
-
-static int next_id_cb(void *param, int argc, char **argv, char **azColName)
-{
-    (void)azColName;
-    int *id = param;
-    if (argc > 0 && argv && argv[0])
-        *id = atoi(argv[0]) + 1;
-    return 0;
-}
-
 static void insert_title(const char *title, const char *title_id, const char *launch,
                          const char *developer, const char *overview)
 {
-    char cmd_title[128], cmd_path[DASH_MAX_PATH * 2], cmd_over[256];
-    char ids[12];
-    int id = 20000;
-    db_command_with_callback("SELECT MAX(id) FROM xbox_titles WHERE page = \"Network\"", next_id_cb, &id);
-    if (id < 20000)
-        id = 20000;
-    lv_snprintf(ids, sizeof(ids), "%d", id);
-    sql_escape(cmd_title, sizeof(cmd_title), title);
-    sql_escape(cmd_path, sizeof(cmd_path), launch);
-    sql_escape(cmd_over, sizeof(cmd_over), overview && overview[0] ? overview : "No Meta-Data");
     db_insert(SQL_TITLE_INSERT, SQL_TITLE_INSERT_CNT, SQL_TITLE_INSERT_FORMAT,
-              ids,
               title_id && title_id[0] ? title_id : "00000000",
-              cmd_title,
-              cmd_path,
+              title,
+              launch,
               "Network",
               developer && developer[0] ? developer : "No Meta-Data",
               "No Meta-Data",
               "2000-01-01",
-              cmd_over,
+              overview && overview[0] ? overview : "No Meta-Data",
               "0",
               "0.0");
 }
