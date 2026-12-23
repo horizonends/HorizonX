@@ -661,6 +661,18 @@ static void build_audio(lv_obj_t *body)
         &dash_settings.ui_sounds, true);
 }
 
+static void on_show_hidden_changed(void)
+{
+    dash_hidden_set_show_hidden(dash_hidden_show_hidden());
+    int cnt = dash_scroller_get_page_count();
+    for (int i = 0; i < cnt; i++)
+    {
+        const char *name = dash_scroller_get_title(i);
+        if (name)
+            dash_scroller_reload_page(name);
+    }
+}
+
 /* ══════════════════════════════════════════════════════════════════
  *  Section: System (view-only for now)
  * ══════════════════════════════════════════════════════════════════ */
@@ -683,6 +695,9 @@ static void build_system(lv_obj_t *body)
         &dash_settings.auto_launch_dvd, false);
     create_toggle_row(body, "Fahrenheit display", NULL,
         &dash_settings.use_fahrenheit, false);
+    create_toggle_row_cb(body, "Show Hidden Games",
+        "Include games hidden from the library.",
+        dash_hidden_show_hidden_ptr(), on_show_hidden_changed, false);
 }
 
 /* ══════════════════════════════════════════════════════════════════

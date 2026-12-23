@@ -45,6 +45,7 @@ int strcasecmp(const char *s1, const char *s2);
 #include "dash_panel.h"
 #include "dash_context_menu.h"
 #include "dash_favorites.h"
+#include "dash_hidden.h"
 #include "dash_overlay_menu.h"
 #include "dash_keyboard.h"
 #include "dash_perf.h"

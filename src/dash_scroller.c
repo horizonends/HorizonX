@@ -1029,6 +1029,12 @@ static int item_scan_callback(void *param, int argc, char **argv, char **azColNa
         return 0;
     }
 
+    if (!dash_hidden_show_hidden() && dash_hidden_contains(argv[2]))
+    {
+        lv_mem_free(item);
+        return 0;
+    }
+
     item->launch_path = lv_strdup(argv[2]);
 
     if (item_cb->tail == NULL)
@@ -1151,6 +1157,13 @@ static void item_scan_add(lv_obj_t *scroller, item_strings_callback_t *item_cb)
             lv_label_set_text(star, LV_SYMBOL_OK);
             lv_obj_set_style_text_color(star, lv_color_hex(0xA7C080), LV_PART_MAIN);
             lv_obj_align(star, LV_ALIGN_TOP_RIGHT, -10, 8);
+        }
+        if (item->launch_path && dash_hidden_contains(item->launch_path))
+        {
+            lv_obj_t *hid = lv_label_create(tile);
+            lv_label_set_text(hid, "H");
+            lv_obj_set_style_text_color(hid, lv_color_hex(0xE67E80), LV_PART_MAIN);
+            lv_obj_align(hid, LV_ALIGN_TOP_LEFT, 10, 8);
         }
         add_count++;
         dash_printf(LEVEL_TRACE, "[SCAN] Added tile #%d: '%s' (db_id=%d)\n",
