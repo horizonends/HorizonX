@@ -10,7 +10,8 @@
 /* ============================================================
  *  State
  * ============================================================ */
-parse_handle_t *parsers[DASH_MAX_PAGES];
+static parse_handle_t *parsers[DASH_LIBRARY_PAGES];
+static bool startup_select;
 static lv_obj_t *rail_wrap;      /* rail viewport (clipped) */
 static lv_obj_t *rail;           /* horizontal flex container, translated */
 static int page_current;
@@ -161,12 +162,6 @@ static void shadows_init(void)
 #define RAIL_ANIM_MS   550
 #define ART_ZOOM_MS    700
 
-#ifdef NXDK
-#define JPEG_BPP (2)
-#else
-#define JPEG_BPP (4)
-#endif
-
 typedef struct
 {
     lv_obj_t *image_container;
@@ -252,6 +247,8 @@ static void _anim_tile_x_cb(void *obj, int32_t val) { lv_obj_set_x((lv_obj_t *)o
 static void _anim_tile_y_cb(void *obj, int32_t val) { lv_obj_set_y((lv_obj_t *)obj, val); }
 static void _anim_art_zoom_cb(void *obj, int32_t val) { lv_img_set_zoom((lv_obj_t *)obj, (uint16_t)val); }
 
+static void tile_set_focus_ring(lv_obj_t *tile, bool focused);
+
 /* Apply position, size, opa, and focus ring to a tile based on its slot */
 static void tile_apply_state(lv_obj_t *tile, int index, int sel, bool animate)
 {
@@ -275,6 +272,12 @@ static void tile_apply_state(lv_obj_t *tile, int index, int sel, bool animate)
 
     /* Animate boxart canvas zoom to match tile size */
     title_t *td = tile->user_data;
+    if (td && td->jpg_info)
+    {
+        td->jpg_info->target_w = target_w;
+        td->jpg_info->target_h = target_h;
+        if (td->jpg_info->canvas) lv_obj_center(td->jpg_info->canvas);
+    }
     uint16_t target_art_zoom = 256;
     if (td && td->jpg_info && td->jpg_info->canvas && td->jpg_info->w > 0)
     {
@@ -353,28 +356,8 @@ static void tile_apply_state(lv_obj_t *tile, int index, int sel, bool animate)
         }
     }
 
-    /* Focus ring — only update when the tile's focused state changes.
-     * border_width differs between selected (3) and unselected (1),
-     * so we use it to detect whether styles need updating. */
     bool is_focused = (delta == 0);
-    bool was_focused = (lv_obj_get_style_border_width(tile, LV_PART_MAIN) == 3);
-    if (is_focused != was_focused)
-    {
-        if (is_focused)
-        {
-            lv_obj_set_style_bg_color(tile, dash_accent_color, LV_PART_MAIN);
-            lv_obj_set_style_border_width(tile, 3, LV_PART_MAIN);
-            lv_obj_set_style_border_color(tile, dash_accent_color, LV_PART_MAIN);
-            lv_obj_set_style_border_opa(tile, LV_OPA_COVER, LV_PART_MAIN);
-        }
-        else
-        {
-            lv_obj_set_style_bg_color(tile, EF_BG2, LV_PART_MAIN);
-            lv_obj_set_style_border_width(tile, 1, LV_PART_MAIN);
-            lv_obj_set_style_border_color(tile, EF_FG, LV_PART_MAIN);
-            lv_obj_set_style_border_opa(tile, 51, LV_PART_MAIN);
-        }
-    }
+    tile_set_focus_ring(tile, is_focused);
 
     /* Position and scale pre-rendered shadow behind tile.
      * lv_img zooms from center pivot, so we position center-on-center. */
@@ -444,76 +427,94 @@ static void tile_apply_state(lv_obj_t *tile, int index, int sel, bool animate)
 /* ============================================================
  *  JPEG thumbnail pipeline (preserved from original)
  * ============================================================ */
+static void tile_fit_art(title_t *td);
+static void tile_show_title(title_t *td, bool show);
+static void cache_free(void *value);
+
+/* The list node belongs to the decoder completion. Detach the tile before
+ * cancelling so even a callback already waiting on the LVGL lock is safe. */
+static void cancel_thumbnail(jpeg_ll_value_t *request)
+{
+    title_t *t = request->image_container->user_data;
+    request->image_container = NULL;
+    jpeg_decoder_abort(t->jpg_info->decomp_handle);
+    t->jpg_info->decomp_handle = NULL;
+}
+
 static void jpg_decompression_complete_cb(void *img, void *mem, int w, int h, void *user_data)
 {
-    lv_obj_t *image_container = user_data;
-    title_t *t = image_container->user_data;
-
     lvgl_getlock();
-
-    if (img == NULL)
+    jpeg_ll_value_t *request = user_data;
+    lv_obj_t *tile = request->image_container;
+    _lv_ll_remove(&jpeg_decomp_list, request);
+    lv_mem_free(request);
+    if (!tile)
     {
-        t->jpg_info->decomp_handle = NULL;
+        free(mem);
         lvgl_removelock();
         return;
     }
 
-    t->jpg_info->mem = mem;
-    t->jpg_info->image = img;
-    t->jpg_info->w = w;
-    t->jpg_info->h = h;
-    t->jpg_info->decomp_handle = NULL;
-
-    t->jpg_info->canvas = lv_canvas_create(image_container);
-
-    lv_img_cf_t cf = LV_IMG_CF_TRUE_COLOR;
-    assert(JPEG_BPP == 2 || JPEG_BPP == 4);
-    if (JPEG_BPP * 8 != LV_COLOR_DEPTH)
+    title_t *t = tile->user_data;
+    jpg_info_t *info = t->jpg_info;
+    info->decomp_handle = NULL;
+    if (!img || !mem || w <= 0 || h <= 0)
     {
-        cf = (JPEG_BPP == 2) ? LV_IMG_CF_RGB565 : LV_IMG_CF_RGBA8888;
+        free(mem);
+        info->failed = true;
+        tile_show_title(t, true);
+        lvgl_removelock();
+        return;
     }
 
-    lv_canvas_set_buffer(t->jpg_info->canvas, img, w, h, cf);
-    lv_img_set_size_mode(t->jpg_info->canvas, LV_IMG_SIZE_MODE_REAL);
+    info->mem = mem;
+    info->image = img;
+    info->w = w;
+    info->h = h;
+    info->canvas = lv_canvas_create(tile);
+    lv_img_cf_t cf = LV_IMG_CF_TRUE_COLOR;
+    if (DASH_JPEG_BPP * 8 != LV_COLOR_DEPTH)
+        cf = DASH_JPEG_BPP == 2 ? LV_IMG_CF_RGB565 : LV_IMG_CF_RGBA8888;
+    lv_canvas_set_buffer(info->canvas, img, w, h, cf);
+    lv_img_set_size_mode(info->canvas, LV_IMG_SIZE_MODE_REAL);
+    lv_obj_move_to_index(info->canvas, 0);
+    tile_fit_art(t);
+    tile_show_title(t, false);
 
-    /* Zoom to cover the tile (like CSS background-size: cover).
-     * Always use the base tile dimensions — the tile may not have been
-     * laid out yet on initial load, so lv_obj_get_width could return 0
-     * or a stale value. The focus animation scales the tile from here. */
-    uint16_t zoom_w = DASH_TILE_W * 256 / w;
-    uint16_t zoom_h = DASH_TILE_H * 256 / h;
-    lv_img_set_zoom(t->jpg_info->canvas, LV_MIN(zoom_w, zoom_h));
-    lv_obj_mark_layout_as_dirty(t->jpg_info->canvas);
-
-    lv_lru_set(thumbnail_cache, &image_container, sizeof(lv_obj_t *), t, w * h * JPEG_BPP);
-    dash_perf_set_thumb_cache(0, /* count not tracked by lv_lru */
-                              thumbnail_cache->total_memory - thumbnail_cache->free_memory);
+    if (lv_lru_set(thumbnail_cache, &tile, sizeof(tile), t, (size_t)w * h * DASH_JPEG_BPP) != LV_LRU_OK)
+    {
+        cache_free(t);
+        info->failed = true;
+    }
+    dash_perf_set_thumb_cache(0, thumbnail_cache->total_memory - thumbnail_cache->free_memory);
     lvgl_removelock();
+}
+
+static void request_thumbnail(lv_obj_t *tile)
+{
+    title_t *t = tile->user_data;
+    jpg_info_t *info = t->jpg_info;
+    if (!info || info->failed || info->decomp_handle) return;
+    if (info->mem)
+    {
+        void *value;
+        lv_lru_get(thumbnail_cache, &tile, sizeof(tile), &value);
+        return;
+    }
+    jpeg_ll_value_t *request = _lv_ll_ins_tail(&jpeg_decomp_list);
+    if (!request) return;
+    request->image_container = tile;
+    info->decomp_handle = jpeg_decoder_queue(info->thumb_path, jpg_decompression_complete_cb, request);
+    if (!info->decomp_handle)
+    {
+        _lv_ll_remove(&jpeg_decomp_list, request);
+        lv_mem_free(request);
+    }
 }
 
 static void update_thumbnail_callback(lv_event_t *event)
 {
-    lv_obj_t *image_container = lv_event_get_target(event);
-    title_t *t = image_container->user_data;
-
-    if (t->jpg_info == NULL) return;
-
-    if (t->jpg_info->decomp_handle == NULL && t->jpg_info->mem == NULL)
-    {
-        t->jpg_info->decomp_handle = jpeg_decoder_queue(t->jpg_info->thumb_path,
-                                                        jpg_decompression_complete_cb, image_container);
-        if (t->jpg_info->decomp_handle)
-        {
-            jpeg_ll_value_t *n = _lv_ll_ins_tail(&jpeg_decomp_list);
-            n->image_container = image_container;
-        }
-    }
-
-    if (t->jpg_info->mem)
-    {
-        lv_obj_t *obj;
-        lv_lru_get(thumbnail_cache, &image_container, sizeof(lv_obj_t *), (void **)&obj);
-    }
+    request_thumbnail(lv_event_get_target(event));
 }
 
 /* ============================================================
@@ -523,8 +524,18 @@ static int get_launch_path_callback(void *param, int argc, char **argv, char **a
 {
     (void)param; (void)azColName; (void)argc;
     assert(argc == 1);
-    strncpy(dash_launch_path, argv[0], DASH_MAX_PATH);
+    if (argv[0] && strlen(argv[0]) < DASH_MAX_PATH) strcpy(dash_launch_path, argv[0]);
     return 0;
+}
+
+static bool lookup_launch_path(int id)
+{
+    char cmd[SQL_MAX_COMMAND_LEN];
+    dash_launch_path[0] = '\0';
+    if (id < 0) return false;
+    lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_GET_LAUNCH_PATH, id);
+    db_command_with_callback(cmd, get_launch_path_callback, NULL);
+    return dash_launch_path[0] != '\0';
 }
 
 /* Fetch developer/year for the meta subtitle */
@@ -642,11 +653,64 @@ static void update_indicator_dots(int sel, int total)
     }
 }
 
+static void tile_set_focus_ring(lv_obj_t *tile, bool focused)
+{
+    bool was_focused = (lv_obj_get_style_border_width(tile, LV_PART_MAIN) == 3);
+    if (focused == was_focused &&
+        (!focused || lv_obj_get_style_border_color(tile, LV_PART_MAIN).full == dash_accent_color.full))
+        return;
+    if (focused)
+    {
+        lv_obj_set_style_bg_color(tile, dash_accent_color, LV_PART_MAIN);
+        lv_obj_set_style_border_width(tile, 3, LV_PART_MAIN);
+        lv_obj_set_style_border_color(tile, dash_accent_color, LV_PART_MAIN);
+        lv_obj_set_style_border_opa(tile, LV_OPA_COVER, LV_PART_MAIN);
+    }
+    else
+    {
+        lv_obj_set_style_bg_color(tile, EF_BG2, LV_PART_MAIN);
+        lv_obj_set_style_border_width(tile, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(tile, EF_FG, LV_PART_MAIN);
+        lv_obj_set_style_border_opa(tile, 51, LV_PART_MAIN);
+    }
+}
+
+static void tile_fit_art(title_t *td)
+{
+    jpg_info_t *info = td->jpg_info;
+    if (!info || !info->canvas || info->w <= 0 || info->h <= 0 ||
+        info->target_w <= 0 || info->target_h <= 0) return;
+    int zoom_w = info->target_w * 256 / info->w;
+    int zoom_h = info->target_h * 256 / info->h;
+    lv_img_set_zoom(info->canvas, LV_CLAMP(1, LV_MIN(zoom_w, zoom_h), UINT16_MAX));
+    lv_obj_center(info->canvas);
+}
+
+static void tile_show_title(title_t *td, bool show)
+{
+    if (!td || !td->title_lbl)
+        return;
+    if (show)
+        lv_obj_clear_flag(td->title_lbl, LV_OBJ_FLAG_HIDDEN);
+    else
+        lv_obj_add_flag(td->title_lbl, LV_OBJ_FLAG_HIDDEN);
+}
+
 static void rail_update_focus(bool animate)
 {
     if (!rail) return;
     int child_cnt = lv_obj_get_child_cnt(rail);
-    if (child_cnt <= 1) return;
+    if (child_cnt <= 1)
+    {
+        dash_update_meta("", "");
+        dash_update_hero_counter(0, 0);
+        dash_backdrop_update(NULL);
+        if (dots_container) lv_obj_add_flag(dots_container, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+
+    if (dots_container)
+        lv_obj_clear_flag(dots_container, LV_OBJ_FLAG_HIDDEN);
 
     slots_init();
 
@@ -714,12 +778,17 @@ static void item_selection_callback(lv_event_t *event)
     {
         /* Ignore focus events from LVGL group cycling during tab nav —
          * these corrupt selected_index as LVGL walks through all tiles. */
-        if (dash_tab_nav_is_active())
+        if (suppress_focus_anim)
+        {
+            suppress_focus_anim = false;
+            return;
+        }
+        if (dash_tab_nav_is_active() || dash_focus_in_menu() ||
+            lv_obj_get_parent(item_container) != rail || !t->rail_index)
             return;
 
         /* O(1) index lookup via cached rail_index */
         selected_index = t->rail_index;
-        suppress_focus_anim = false;
         rail_update_focus(true);
     }
     else if (e == LV_EVENT_KEY)
@@ -727,6 +796,10 @@ static void item_selection_callback(lv_event_t *event)
         lv_key_t key = *((lv_key_t *)lv_event_get_param(event));
         int child_cnt = lv_obj_get_child_cnt(rail);
         int last = child_cnt - 1;
+        startup_select = false;
+        if (parsers[page_current]->loading &&
+            (key == LV_KEY_ENTER || key == DASH_KEY_BACK || key == DASH_CONTEXT_PAGE || key == DASH_INFO_PAGE))
+            return;
 
         if (key == LV_KEY_RIGHT)
         {
@@ -757,8 +830,6 @@ static void item_selection_callback(lv_event_t *event)
             selected_index = 1; /* reset selection when switching pages */
             dash_scroller_set_page();
             dash_scroller_sync_tab();
-            dash_update_meta("", "");
-            dash_update_hero_counter(0, 0);
             return;
         }
         else if (key == DASH_INFO_PAGE && selected_index > 0)
@@ -773,9 +844,7 @@ static void item_selection_callback(lv_event_t *event)
         }
         else if (key == DASH_KEY_BACK && selected_index > 0)
         {
-            char cmd[SQL_MAX_COMMAND_LEN];
-            lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_GET_LAUNCH_PATH, t->db_id);
-            db_command_with_callback(cmd, get_launch_path_callback, NULL);
+            if (!lookup_launch_path(t->db_id)) return;
             dash_favorites_toggle(dash_launch_path);
             dash_scroller_reload_page("Favorites");
             if (parsers[page_current] && strcmp(parsers[page_current]->page_title, "Favorites") != 0)
@@ -791,10 +860,7 @@ static void item_selection_callback(lv_event_t *event)
         {
             char cmd[SQL_MAX_COMMAND_LEN];
             char time_str[20];
-            lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_GET_LAUNCH_PATH, t->db_id);
-            db_command_with_callback(cmd, get_launch_path_callback, NULL);
-
-            if (dash_launcher_is_launchable(dash_launch_path))
+            if (lookup_launch_path(t->db_id) && dash_launcher_is_launchable(dash_launch_path))
             {
                 platform_get_iso8601_time(time_str);
                 lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_SET_LAST_LAUNCH_DATETIME, time_str, t->db_id);
@@ -831,13 +897,29 @@ static void item_selection_callback(lv_event_t *event)
                 if (tt->jpg_info)
                 {
                     tt->jpg_info->prevent_abort = true;
-                    lv_event_t ev;
-                    ev.target = tile;
-                    update_thumbnail_callback(&ev);
+                    request_thumbnail(tile);
                 }
             }
         }
     }
+}
+
+static void dash_scroller_show_empty(void)
+{
+    if (rail_wrap == NULL)
+        return;
+    if (!empty_page_label)
+    {
+        empty_page_label = lv_label_create(rail_wrap);
+        lv_obj_set_style_text_font(empty_page_label, &dash_font_ui_16, LV_PART_MAIN);
+        lv_obj_set_style_text_color(empty_page_label, EF_FG_MUTED, LV_PART_MAIN);
+        lv_obj_center(empty_page_label);
+    }
+    if (parsers[page_current])
+        lv_label_set_text_fmt(empty_page_label, "No content in %s", parsers[page_current]->page_title);
+    else
+        lv_label_set_text(empty_page_label, "No content");
+    lv_obj_clear_flag(empty_page_label, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void item_deletion_callback(lv_event_t *event)
@@ -846,228 +928,158 @@ static void item_deletion_callback(lv_event_t *event)
     title_t *t = item_container->user_data;
     if (t->jpg_info)
     {
-        t->jpg_info->decomp_handle = NULL;
+        for (jpeg_ll_value_t *item = _lv_ll_get_head(&jpeg_decomp_list); item;
+             item = _lv_ll_get_next(&jpeg_decomp_list, item))
+            if (item->image_container == item_container) cancel_thumbnail(item);
+        lv_lru_remove(thumbnail_cache, &item_container, sizeof(item_container));
         lv_mem_free(t->jpg_info->thumb_path);
         lv_mem_free(t->jpg_info);
     }
+    if (t->shadow_img && lv_obj_is_valid(t->shadow_img)) lv_obj_del(t->shadow_img);
+    item_container->user_data = NULL;
     lv_mem_free(t);
 }
 
-/* ============================================================
- *  DB scan thread items (preserved from original)
- * ============================================================ */
-typedef struct item_strings
+/* Only plain data crosses from the worker to the UI. The UI owns all
+ * parsers, tiles and focus. A newer request marks an in-flight result stale. */
+typedef struct scan_item
 {
-    char id[8];
+    int db_id;
     char title[MAX_META_LEN];
-    char *launch_path;
-    lv_obj_t *item_container;
-    struct item_strings *next;
-} item_strings_t;
+    char path[DASH_MAX_PATH];
+    bool favorite;
+    struct scan_item *next;
+} scan_item_t;
 
-typedef struct item_strings_callback
+typedef struct
 {
-    item_strings_t *head;
-    item_strings_t *tail;
-} item_strings_callback_t;
+    int page;
+    char query[SQL_MAX_COMMAND_LEN];
+    bool failed;
+    scan_item_t *head, *tail;
+    SDL_atomic_t done;
+    SDL_Thread *thread;
+} page_scan_t;
 
-static int item_scan_callback(void *param, int argc, char **argv, char **azColName)
+static page_scan_t scan;
+static lv_timer_t *scan_timer;
+
+static int item_scan_callback(void *param, int argc, char **argv, char **names)
 {
-    item_strings_callback_t *item_cb = param;
-    (void)argc; (void)azColName;
-
-    dash_printf(LEVEL_TRACE, "[SCAN] item_scan_callback: argc=%d id=%s title=%s path=%s\n",
-                argc,
-                argv[0] ? argv[0] : "NULL",
-                argv[1] ? argv[1] : "NULL",
-                argv[2] ? argv[2] : "NULL");
-
-    item_strings_t *item = lv_mem_alloc(sizeof(item_strings_t));
-    lv_memset(item, 0, sizeof(item_strings_t));
-
-    assert(strcmp(azColName[0], SQL_TITLE_DB_ID) == 0);
-    assert(strcmp(azColName[1], SQL_TITLE_NAME) == 0);
-    assert(strcmp(azColName[2], SQL_TITLE_LAUNCH_PATH) == 0);
-
-    strncpy(item->id, argv[0], sizeof(item->id) - 1);
-    strncpy(item->title, argv[1], sizeof(item->title) - 1);
-
-    if (strlen(argv[2]) <= 3)
-    {
-        dash_printf(LEVEL_WARN, "[SCAN] Skipping item '%s': launch path too short (%s)\n",
-                    item->title, argv[2]);
-        lv_mem_free(item);
+    page_scan_t *job = param;
+    (void)names;
+    if (argc != 4 || !argv[0] || !argv[1] || !argv[2] || !argv[3] ||
+        strlen(argv[2]) <= 3 || strlen(argv[2]) >= DASH_MAX_PATH)
         return 0;
-    }
 
-    item->launch_path = lv_strdup(argv[2]);
-
-    if (item_cb->tail == NULL)
+    scan_item_t *item = calloc(1, sizeof(*item));
+    if (!item)
     {
-        assert(item_cb->head == NULL);
-        item_cb->head = item;
-        item_cb->tail = item;
+        job->failed = true;
+        return 1;
     }
-    else
-    {
-        item_cb->tail->next = item;
-        item_cb->tail = item;
-    }
+    item->db_id = atoi(argv[0]);
+    strncpy(item->title, argv[1], sizeof(item->title) - 1);
+    strcpy(item->path, argv[2]);
+    item->favorite = atoi(argv[3]) != 0;
+    if (job->tail) job->tail->next = item;
+    else job->head = item;
+    job->tail = item;
     return 0;
 }
 
-static void item_scan_add(lv_obj_t *scroller, item_strings_callback_t *item_cb)
+static int db_scan_thread_f(void *param)
 {
-    item_strings_t *item = item_cb->head;
-    int add_count = 0;
-
-    dash_printf(LEVEL_TRACE, "[SCAN] item_scan_add: head=%p scroller=%p\n",
-                (void *)item, (void *)scroller);
-
-    /* First pass: add all items to the rail */
-    while (item)
+    page_scan_t *job = param;
+    db_command_with_callback(job->query, item_scan_callback, job);
+    /* File I/O runs after SQLite releases the database mutex. */
+    for (scan_item_t *item = job->head; item; item = item->next)
     {
-        title_t *t = lv_mem_alloc(sizeof(title_t));
-        assert(t);
-        if (t == NULL) { item = item->next; continue; }
-        t->jpg_info = NULL;
-        t->title[0] = '\0';
-        t->meta_subtitle[0] = '\0';
-        t->meta_cached = false;
-        t->db_id = atoi(item->id);
-        t->rail_index = add_count + 1;  /* 1-based: child[0] is spacer */
-        t->shadow_img = NULL;
-
-        lvgl_getlock();
-        shadows_init();
-
-        t->shadow_img = NULL; /* created after tile below */
-
-        /* Create tile container */
-        lv_obj_t *tile = lv_obj_create(scroller);
-        item->item_container = tile;
-        tile->user_data = t;
-        lv_obj_add_style(tile, &rail_tile_style, LV_PART_MAIN);
-        lv_obj_clear_flag(tile, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_size(tile, DASH_TILE_W, DASH_TILE_H);
-
-        /* Initial state: default size/opa, will be positioned by rail_update_focus */
-        lv_obj_set_size(tile, DASH_TILE_W * SIZE_PCT_DEFAULT / 100,
-                              DASH_TILE_H * SIZE_PCT_DEFAULT / 100);
-        lv_obj_set_style_opa(tile, OPA_DEFAULT, LV_PART_MAIN);
-        lv_obj_clear_flag(tile, LV_OBJ_FLAG_GESTURE_BUBBLE | LV_OBJ_FLAG_SCROLL_CHAIN);
-
-        /* Check if box art exists — if so, skip the card overlay.
-         * We check the file directly since jpg_info isn't set until the second pass. */
+        char *name = item->path;
+        for (char *p = name; *p; ++p)
+            if (*p == '/' || *p == '\\') name = p + 1;
+        if (name == item->path || (size_t)(name - item->path) + sizeof(DASH_GAME_THUMBNAIL) > sizeof(item->path))
         {
-            char thumb_check[DASH_MAX_PATH];
-            strncpy(thumb_check, item->launch_path, DASH_MAX_PATH - 1);
-            thumb_check[DASH_MAX_PATH - 1] = '\0';
-            char *sep = strrchr(thumb_check, DASH_PATH_SEPARATOR);
-            bool has_art = false;
-            if (sep)
-            {
-                strcpy(sep + 1, DASH_GAME_THUMBNAIL);
-                DWORD attr = GetFileAttributes(thumb_check);
-                has_art = (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
-            }
-            if (!has_art)
-            {
-            /* Bottom gradient strip for title legibility */
-            lv_obj_t *grad = lv_obj_create(tile);
-            lv_obj_set_size(grad, DASH_TILE_W, DASH_TILE_H * 2 / 5);
-            lv_obj_align(grad, LV_ALIGN_BOTTOM_MID, 0, 0);
-            lv_obj_set_style_bg_color(grad, lv_color_black(), LV_PART_MAIN);
-            lv_obj_set_style_bg_opa(grad, 180, LV_PART_MAIN);
-            lv_obj_set_style_bg_grad_color(grad, lv_color_black(), LV_PART_MAIN);
-            lv_obj_set_style_bg_grad_dir(grad, LV_GRAD_DIR_VER, LV_PART_MAIN);
-            lv_obj_set_style_bg_main_stop(grad, 0, LV_PART_MAIN);
-            lv_obj_set_style_bg_grad_stop(grad, 255, LV_PART_MAIN);
-            lv_obj_set_style_border_width(grad, 0, LV_PART_MAIN);
-            lv_obj_set_style_radius(grad, 0, LV_PART_MAIN);
-            lv_obj_set_style_pad_all(grad, 0, LV_PART_MAIN);
-            lv_obj_clear_flag(grad, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-
-            /* Title label at bottom */
-            lv_obj_t *title_lbl = lv_label_create(tile);
-            lv_obj_set_style_text_font(title_lbl, &dash_font_ui_16, LV_PART_MAIN);
-            lv_obj_set_style_text_color(title_lbl, lv_color_white(), LV_PART_MAIN);
-            lv_obj_set_width(title_lbl, DASH_TILE_W - 28);
-            lv_label_set_text(title_lbl, item->title);
-            lv_label_set_long_mode(title_lbl, LV_LABEL_LONG_DOT);
-            lv_obj_align(title_lbl, LV_ALIGN_BOTTOM_LEFT, 14, -12);
-            }
-        }
-
-        /* Input callbacks */
-        lv_group_add_obj(lv_group_get_default(), tile);
-        lv_obj_add_event_cb(tile, item_selection_callback, LV_EVENT_KEY, NULL);
-        lv_obj_add_event_cb(tile, item_selection_callback, LV_EVENT_FOCUSED, NULL);
-        lv_obj_add_event_cb(tile, item_deletion_callback, LV_EVENT_DELETE, NULL);
-
-        /* Create shadow (hidden until tile_apply_state shows it for focused tile) */
-        {
-            lv_obj_t *shd = lv_img_create(rail_wrap);
-            lv_img_set_src(shd, &shadow_unfocused_img);
-            lv_obj_clear_flag(shd, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_add_flag(shd, LV_OBJ_FLAG_IGNORE_LAYOUT | LV_OBJ_FLAG_HIDDEN);
-            lv_obj_move_to_index(shd, 0);
-            t->shadow_img = shd;
-        }
-
-        strncpy(t->title, item->title, sizeof(t->title) - 1);
-        if (item->launch_path && dash_favorites_contains(item->launch_path))
-        {
-            lv_obj_t *star = lv_label_create(tile);
-            lv_label_set_text(star, LV_SYMBOL_OK);
-            lv_obj_set_style_text_color(star, lv_color_hex(0xA7C080), LV_PART_MAIN);
-            lv_obj_align(star, LV_ALIGN_TOP_RIGHT, -10, 8);
-        }
-        add_count++;
-        dash_printf(LEVEL_TRACE, "[SCAN] Added tile #%d: '%s' (db_id=%d)\n",
-                    add_count, t->title, t->db_id);
-        lvgl_removelock();
-        item = item->next;
-    }
-
-    dash_printf(LEVEL_TRACE, "[SCAN] item_scan_add: total tiles added = %d, scroller child_cnt = %d\n",
-                add_count, (int)lv_obj_get_child_cnt(scroller));
-
-    /* Second pass: scan for thumbnails */
-    char *thumb_path = lv_mem_alloc(DASH_MAX_PATH);
-    item = item_cb->head;
-    while (item)
-    {
-        lv_obj_t *item_container = item->item_container;
-        title_t *t = item_container->user_data;
-
-        strcpy(thumb_path, item->launch_path);
-        lv_mem_free(item->launch_path);
-        char *b = strrchr(thumb_path, DASH_PATH_SEPARATOR);
-        if (b == NULL) { item = item->next; continue; }
-        strcpy(&b[1], DASH_GAME_THUMBNAIL);
-
-        DWORD fileAttributes = GetFileAttributes(thumb_path);
-        if (fileAttributes == INVALID_FILE_ATTRIBUTES || (fileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-        {
-            item = item->next;
+            item->path[0] = '\0';
             continue;
         }
-
-        jpg_info_t *jpg_info = lv_mem_alloc(sizeof(jpg_info_t));
-        assert(jpg_info);
-        if (jpg_info == NULL) { item = item->next; continue; }
-        lv_memset(jpg_info, 0, sizeof(jpg_info_t));
-        jpg_info->thumb_path = lv_strdup(thumb_path);
-
-        lvgl_getlock();
-        t->jpg_info = jpg_info;
-        lv_obj_add_event_cb(item_container, update_thumbnail_callback, LV_EVENT_DRAW_MAIN_END, NULL);
-        lv_obj_invalidate(item_container);
-        lvgl_removelock();
-        item = item->next;
+        strcpy(name, DASH_GAME_THUMBNAIL);
+        DWORD attr = GetFileAttributes(item->path);
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY))
+            item->path[0] = '\0';
     }
-    lv_mem_free(thumb_path);
+    SDL_AtomicSet(&job->done, 1);
+    return 0;
+}
+
+static void add_tile(lv_obj_t *scroller, const scan_item_t *item)
+{
+    title_t *t = lv_mem_alloc(sizeof(*t));
+    if (!t) return;
+    lv_memset(t, 0, sizeof(*t));
+    t->db_id = item->db_id;
+    t->rail_index = lv_obj_get_child_cnt(scroller);
+    strcpy(t->title, item->title);
+
+    lv_obj_t *tile = lv_obj_create(scroller);
+    tile->user_data = t;
+    lv_obj_add_style(tile, &rail_tile_style, LV_PART_MAIN);
+    lv_obj_clear_flag(tile, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE | LV_OBJ_FLAG_SCROLL_CHAIN);
+    lv_obj_set_size(tile, DASH_TILE_W * SIZE_PCT_DEFAULT / 100, DASH_TILE_H * SIZE_PCT_DEFAULT / 100);
+    lv_obj_set_style_opa(tile, OPA_DEFAULT, LV_PART_MAIN);
+
+    if (item->path[0])
+    {
+        t->jpg_info = lv_mem_alloc(sizeof(jpg_info_t));
+        if (t->jpg_info)
+        {
+            lv_memset(t->jpg_info, 0, sizeof(jpg_info_t));
+            t->jpg_info->thumb_path = lv_strdup(item->path);
+            lv_obj_add_event_cb(tile, update_thumbnail_callback, LV_EVENT_DRAW_MAIN_END, NULL);
+        }
+    }
+    else
+    {
+        lv_obj_t *grad = lv_obj_create(tile);
+        lv_obj_set_size(grad, lv_pct(100), lv_pct(40));
+        lv_obj_align(grad, LV_ALIGN_BOTTOM_MID, 0, 0);
+        lv_obj_set_style_bg_color(grad, lv_color_black(), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(grad, 180, LV_PART_MAIN);
+        lv_obj_set_style_bg_grad_color(grad, lv_color_black(), LV_PART_MAIN);
+        lv_obj_set_style_bg_grad_dir(grad, LV_GRAD_DIR_VER, LV_PART_MAIN);
+        lv_obj_set_style_bg_main_stop(grad, 0, LV_PART_MAIN);
+        lv_obj_set_style_bg_grad_stop(grad, 255, LV_PART_MAIN);
+        lv_obj_set_style_border_width(grad, 0, LV_PART_MAIN);
+        lv_obj_set_style_radius(grad, 0, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(grad, 0, LV_PART_MAIN);
+        lv_obj_clear_flag(grad, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    }
+
+    t->title_lbl = lv_label_create(tile);
+    lv_obj_set_style_text_font(t->title_lbl, &dash_font_ui_16, LV_PART_MAIN);
+    lv_obj_set_style_text_color(t->title_lbl, lv_color_white(), LV_PART_MAIN);
+    lv_obj_set_width(t->title_lbl, DASH_TILE_W - 28);
+    lv_label_set_text(t->title_lbl, item->title);
+    lv_label_set_long_mode(t->title_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_align(t->title_lbl, LV_ALIGN_BOTTOM_LEFT, 14, -12);
+
+    lv_group_add_obj(lv_group_get_default(), tile);
+    lv_obj_add_event_cb(tile, item_selection_callback, LV_EVENT_KEY, NULL);
+    lv_obj_add_event_cb(tile, item_selection_callback, LV_EVENT_FOCUSED, NULL);
+    lv_obj_add_event_cb(tile, item_deletion_callback, LV_EVENT_DELETE, NULL);
+
+    t->shadow_img = lv_img_create(rail_wrap);
+    lv_img_set_src(t->shadow_img, &shadow_unfocused_img);
+    lv_obj_clear_flag(t->shadow_img, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(t->shadow_img, LV_OBJ_FLAG_IGNORE_LAYOUT | LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_to_index(t->shadow_img, 0);
+    if (item->favorite)
+    {
+        lv_obj_t *star = lv_label_create(tile);
+        lv_label_set_text(star, LV_SYMBOL_OK);
+        lv_obj_set_style_text_color(star, lv_color_hex(0xA7C080), LV_PART_MAIN);
+        lv_obj_align(star, LV_ALIGN_TOP_RIGHT, -10, 8);
+    }
 }
 
 static void dash_scroller_get_sort_strings(unsigned int sort_index, const char **sort_by, const char **order_by)
@@ -1081,201 +1093,193 @@ static void dash_scroller_get_sort_strings(unsigned int sort_index, const char *
     }
 }
 
-static int db_scan_thread_f(void *param)
+static void build_page_query(page_scan_t *job, const char *page_title)
 {
-    parse_handle_t *p = param;
-    char cmd[SQL_MAX_COMMAND_LEN];
-    SDL_SetThreadPriority(SDL_THREAD_PRIORITY_LOW);
-
-    dash_printf(LEVEL_TRACE, "[SCAN] db_scan_thread_f: page='%s' scroller=%p\n",
-                p->page_title, (void *)p->scroller);
-
-    item_strings_callback_t item_cb;
-    lv_memset(&item_cb, 0, sizeof(item_strings_callback_t));
-
-    if (strcmp(p->page_title, "Recent") == 0)
+    static const char columns[] =
+        "SELECT t.id,t.title,t.launch_path,"
+        "EXISTS(SELECT 1 FROM favorites WHERE launch_path=t.launch_path) ";
+    if (!strcmp(page_title, "Favorites"))
     {
-        lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_GET_RECENT,
-                    SQL_TITLE_DB_ID "," SQL_TITLE_NAME "," SQL_TITLE_LAUNCH_PATH,
-                    dash_settings.earliest_recent_date, dash_settings.max_recent_items);
-        dash_printf(LEVEL_TRACE, "[SCAN] Recent query: %s\n", cmd);
-        db_command_with_callback(cmd, item_scan_callback, &item_cb);
-        item_scan_add(p->scroller, &item_cb);
+        /* Prefer a scanned title, falling back to a browser-only Recent row.
+         * A path present on multiple pages still produces exactly one tile. */
+        sqlite3_snprintf(sizeof(job->query), job->query,
+            "%s FROM favorites f JOIN " SQL_TITLES_NAME " t ON t.id=("
+            "SELECT x.id FROM " SQL_TITLES_NAME " x WHERE x.launch_path=f.launch_path"
+            " ORDER BY x.page='__RECENT__',x.id LIMIT 1) ORDER BY f.starred_at DESC,f.launch_path", columns);
     }
-    else if (strcmp(p->page_title, "Favorites") == 0)
+    else if (!strcmp(page_title, "Recent"))
     {
-        lv_snprintf(cmd, sizeof(cmd),
-                    "SELECT t.%s, t.%s, t.%s FROM %s t "
-                    "INNER JOIN favorites f ON t.%s = f.launch_path "
-                    "WHERE t.%s != \"__RECENT__\" "
-                    "GROUP BY t.%s ORDER BY f.starred_at DESC",
-                    SQL_TITLE_DB_ID, SQL_TITLE_NAME, SQL_TITLE_LAUNCH_PATH,
-                    SQL_TITLES_NAME, SQL_TITLE_LAUNCH_PATH, SQL_TITLE_PAGE,
-                    SQL_TITLE_LAUNCH_PATH);
-        dash_printf(LEVEL_TRACE, "[SCAN] Favorites query: %s\n", cmd);
-        db_command_with_callback(cmd, item_scan_callback, &item_cb);
-        item_scan_add(p->scroller, &item_cb);
+        sqlite3_snprintf(sizeof(job->query), job->query,
+            "%s FROM " SQL_TITLES_NAME " t WHERE " SQL_TITLE_LAST_LAUNCH " != '0' AND "
+            SQL_TITLE_LAST_LAUNCH " > %Q ORDER BY " SQL_TITLE_LAST_LAUNCH " DESC LIMIT %d",
+            columns, dash_settings.earliest_recent_date, dash_settings.max_recent_items);
     }
     else
     {
         int sort_index = 0;
         const char *sort_by, *order_by;
-        dash_scroller_get_sort_value(p->page_title, &sort_index);
+        dash_scroller_get_sort_value(page_title, &sort_index);
         dash_scroller_get_sort_strings(sort_index, &sort_by, &order_by);
-
-        lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_GET_SORTED_LIST,
-                    SQL_TITLE_DB_ID "," SQL_TITLE_NAME "," SQL_TITLE_LAUNCH_PATH,
-                    p->page_title, sort_by, order_by);
-        dash_printf(LEVEL_TRACE, "[SCAN] Page query: %s\n", cmd);
-        db_command_with_callback(cmd, item_scan_callback, &item_cb);
-        item_scan_add(p->scroller, &item_cb);
+        sqlite3_snprintf(sizeof(job->query), job->query,
+            "%s FROM " SQL_TITLES_NAME " t WHERE t.page=%Q ORDER BY %s COLLATE NOCASE %s",
+            columns, page_title, sort_by, order_by);
     }
+}
 
-    while (item_cb.head)
+static void discard_scan(void)
+{
+    while (scan.head)
     {
-        item_strings_t *next_item = item_cb.head->next;
-        lv_mem_free(item_cb.head);
-        item_cb.head = next_item;
+        scan_item_t *next = scan.head->next;
+        free(scan.head);
+        scan.head = next;
     }
+    scan.tail = NULL;
+    scan.page = -1;
+}
 
-    /* After items are added, update focus and potentially switch to this page */
-    lvgl_getlock();
-    int child_cnt = lv_obj_get_child_cnt(p->scroller);
-    int active_child_cnt = rail ? (int)lv_obj_get_child_cnt(rail) : 0;
-    dash_printf(LEVEL_TRACE, "[SCAN] Post-scan: page='%s' child_cnt=%d is_active=%d active_cnt=%d\n",
-                p->page_title, child_cnt, (p->scroller == rail), active_child_cnt);
-
-    if (p->scroller == rail && child_cnt > 1)
+static void publish_scan(void)
+{
+    parse_handle_t *p = parsers[scan.page];
+    if (!p || p->dirty) return;
+    lv_obj_t *scroller = p->scroller;
+    bool active = scroller == rail;
+    if (active)
     {
-        /* Active page got content — hide empty label and focus first tile */
-        if (empty_page_label)
-            lv_obj_add_flag(empty_page_label, LV_OBJ_FLAG_HIDDEN);
-        selected_index = 1;
-        lv_obj_t *first_tile = lv_obj_get_child(p->scroller, 1);
-        dash_focus_set_final(lv_obj_get_child(p->scroller, 0));
+        /* Move focus off the outgoing tile before LVGL removes it. */
         suppress_focus_anim = true;
-        dash_focus_change(first_tile);
-        rail_update_focus(false);
+        dash_focus_change(lv_obj_get_child(scroller, 0));
     }
-    else if (child_cnt > 1 && active_child_cnt <= 1)
+    while (lv_obj_get_child_cnt(scroller) > 1)
+        lv_obj_del(lv_obj_get_child(scroller, -1));
+    if (!scan.failed)
     {
-        /* Active page is empty but this page has content — auto-switch */
-        dash_printf(LEVEL_TRACE, "[SCAN] Auto-switching to page '%s' (active page empty)\n", p->page_title);
-        for (int i = 0; i < DASH_MAX_PAGES; i++)
-        {
-            if (parsers[i] && parsers[i]->scroller == p->scroller)
-            {
-                page_current = i;
-                selected_index = 1;
-                dash_scroller_set_page();
-                /* Sync tab bar */
-                dash_scroller_sync_tab();
-                break;
-            }
-        }
+        shadows_init();
+        for (scan_item_t *item = scan.head; item; item = item->next)
+            add_tile(scroller, item);
     }
-    lvgl_removelock();
-
-    return 0;
+    p->loading = false;
+    if (active)
+    {
+        dash_scroller_set_page();
+        if (lv_obj_get_child_cnt(rail) > 1) startup_select = false;
+    }
+    else if (startup_select && lv_obj_get_child_cnt(scroller) > 1 && lv_obj_get_child_cnt(rail) <= 1)
+    {
+        startup_select = false;
+        dash_scroller_set_page_index(scan.page);
+    }
 }
 
-static void cache_free(title_t *t)
+static void scan_tick(lv_timer_t *timer)
 {
-    assert(lv_obj_is_valid(t->jpg_info->canvas));
-    jpeg_decoder_abort(t->jpg_info->decomp_handle);
-    assert(t->jpg_info->mem);
-    free(t->jpg_info->mem);
-    lv_obj_del(t->jpg_info->canvas);
-    t->jpg_info->decomp_handle = NULL;
-    t->jpg_info->mem = NULL;
-    t->jpg_info->image = NULL;
+    (void)timer;
+    if (scan.page >= 0)
+    {
+        if (!SDL_AtomicGet(&scan.done)) return;
+        if (scan.thread)
+        {
+            SDL_WaitThread(scan.thread, NULL);
+            scan.thread = NULL;
+        }
+        /* A menu can have a saved pointer to the currently focused tile. */
+        if (dash_focus_in_menu() && !parsers[scan.page]->dirty) return;
+        publish_scan();
+        discard_scan();
+    }
+
+    int count = dash_scroller_get_page_count();
+    for (int offset = 0; offset < count; ++offset)
+    {
+        int index = (page_current + offset) % count;
+        parse_handle_t *p = parsers[index];
+        if (!p->dirty) continue;
+        p->dirty = false;
+        scan.page = index;
+        scan.failed = false;
+        build_page_query(&scan, p->page_title);
+        SDL_AtomicSet(&scan.done, 0);
+        scan.thread = SDL_CreateThread(db_scan_thread_f, "library_page", &scan);
+        if (!scan.thread) db_scan_thread_f(&scan);
+        break;
+    }
 }
 
-void dash_scroller_clear_page(const char *page_title)
+void dash_scroller_shutdown(void)
 {
-    for (int i = 0; i < DASH_MAX_PAGES; i++)
-    {
-        if (parsers[i] == NULL) continue;
-        if (strcmp(page_title, parsers[i]->page_title) == 0)
-        {
-            lv_obj_t *scroller = parsers[i]->scroller;
-            lv_obj_t *child = lv_obj_get_child(scroller, 1);
-            while (child)
-            {
-                lv_obj_del(child);
-                child = lv_obj_get_child(scroller, 1);
-            }
-        }
-    }
+    jpeg_decoder_deinit();
+    if (scan_timer) lv_timer_del(scan_timer);
+    scan_timer = NULL;
+    if (scan.thread) SDL_WaitThread(scan.thread, NULL);
+    scan.thread = NULL;
+    discard_scan();
 }
 
 void dash_scroller_reload_page(const char *page_title)
 {
-    dash_scroller_clear_page(page_title);
-    for (int i = 0; i < DASH_MAX_PAGES; i++)
+    if (!page_title) return;
+    startup_select = false;
+    for (int i = 0; i < DASH_LIBRARY_PAGES; ++i)
     {
-        if (parsers[i] && strcmp(parsers[i]->page_title, page_title) == 0)
-        {
-            parsers[i]->db_scan_thread = SDL_CreateThread(
-                db_scan_thread_f, "reload_thread", parsers[i]);
-            break;
-        }
+        parse_handle_t *p = parsers[i];
+        if (p && !strcmp(page_title, p->page_title))
+            p->dirty = p->loading = true;
     }
+}
+
+static bool is_disk_page(const char *name)
+{
+    return name && strcmp(name, "Favorites") && strcmp(name, "Recent");
 }
 
 void dash_scroller_rescan_page(const char *page_title)
 {
-    dash_printf(LEVEL_TRACE, "[RESCAN] Clearing and rescanning '%s'\n", page_title);
-
-    /* Favorites is a saved shortlist, not a disk scan page. */
-    if (page_title && strcmp(page_title, "Favorites") == 0)
+    if (is_disk_page(page_title))
     {
-        dash_scroller_reload_page(page_title);
-        return;
+        db_rebuild_page(dash_search_paths, page_title);
+        dash_scroller_reload_page("Favorites");
+        dash_scroller_reload_page("Recent");
     }
-
-    /* Clear existing tiles from the scroller */
-    dash_scroller_clear_page(page_title);
-
-    /* Delete DB entries for this page and rescan from disk */
-    db_rebuild_page(dash_search_paths, page_title);
-
-    /* Re-scan DB into the scroller by launching the scan thread */
-    for (int i = 0; i < DASH_MAX_PAGES; i++)
-    {
-        if (parsers[i] && strcmp(parsers[i]->page_title, page_title) == 0)
-        {
-            parsers[i]->db_scan_thread = SDL_CreateThread(
-                db_scan_thread_f, "rescan_thread", parsers[i]);
-            break;
-        }
-    }
+    dash_scroller_reload_page(page_title);
 }
 
-static void jpeg_clear_timer(lv_timer_t *t)
+void dash_scroller_rescan_all(void)
 {
-    (void)t;
-    jpeg_ll_value_t *item = _lv_ll_get_head(&jpeg_decomp_list);
-    while (item)
+    int count = dash_scroller_get_page_count();
+    for (int i = 0; i < count; ++i)
     {
-        lv_obj_t *image_container = item->image_container;
-        title_t *title = image_container->user_data;
-        assert(title->jpg_info);
-        if (lv_obj_is_visible(image_container) == false && title->jpg_info->prevent_abort == false)
-        {
-            jpeg_decoder_abort(title->jpg_info->decomp_handle);
-            title->jpg_info->decomp_handle = NULL;
-        }
-        if (title->jpg_info->decomp_handle == NULL)
-        {
-            _lv_ll_remove(&jpeg_decomp_list, item);
-            lv_mem_free(item);
-            item = _lv_ll_get_head(&jpeg_decomp_list);
-        }
-        else
-        {
-            item = _lv_ll_get_next(&jpeg_decomp_list, item);
-        }
+        const char *name = parsers[i]->page_title;
+        if (is_disk_page(name)) db_rebuild_page(dash_search_paths, name);
+    }
+    /* Rebuild the two derived pages once, after all source IDs are final. */
+    for (int i = 0; i < count; ++i)
+        dash_scroller_reload_page(parsers[i]->page_title);
+}
+
+static void cache_free(void *value)
+{
+    title_t *t = value;
+    jpg_info_t *info = t->jpg_info;
+    lv_obj_t *canvas = info->canvas;
+    info->canvas = NULL;
+    info->w = info->h = 0;
+    if (canvas) lv_obj_del(canvas);
+    free(info->mem);
+    info->mem = info->image = NULL;
+    tile_show_title(t, true);
+}
+
+static void jpeg_clear_timer(lv_timer_t *timer)
+{
+    (void)timer;
+    for (jpeg_ll_value_t *item = _lv_ll_get_head(&jpeg_decomp_list); item;
+         item = _lv_ll_get_next(&jpeg_decomp_list, item))
+    {
+        lv_obj_t *tile = item->image_container;
+        if (!tile) continue;
+        title_t *t = tile->user_data;
+        if (!lv_obj_is_visible(tile) && !t->jpg_info->prevent_abort)
+            cancel_thumbnail(item);
     }
 }
 
@@ -1284,8 +1288,8 @@ static void jpeg_clear_timer(lv_timer_t *t)
  * ============================================================ */
 void dash_scroller_set_page()
 {
-    toml_array_t *pages = toml_array_in(dash_search_paths, "pages");
-    int page_max = LV_MIN(toml_array_nelem(pages), DASH_MAX_PAGES);
+    int page_max = dash_scroller_get_page_count();
+    if (page_max <= 0) return;
     page_current = LV_CLAMP(0, page_current, page_max - 1);
 
     dash_printf(LEVEL_TRACE, "[PAGE] dash_scroller_set_page: page_current=%d page_max=%d\n",
@@ -1311,15 +1315,7 @@ void dash_scroller_set_page()
         dash_printf(LEVEL_TRACE, "[PAGE] No items (only null item), selected_index=0\n");
 
         /* Show empty page message */
-        if (!empty_page_label)
-        {
-            empty_page_label = lv_label_create(rail_wrap);
-            lv_obj_set_style_text_font(empty_page_label, &dash_font_ui_16, LV_PART_MAIN);
-            lv_obj_set_style_text_color(empty_page_label, EF_FG_MUTED, LV_PART_MAIN);
-            lv_obj_center(empty_page_label);
-        }
-        lv_label_set_text_fmt(empty_page_label, "No content in %s", parsers[page_current]->page_title);
-        lv_obj_clear_flag(empty_page_label, LV_OBJ_FLAG_HIDDEN);
+        dash_scroller_show_empty();
     }
     else
     {
@@ -1331,7 +1327,7 @@ void dash_scroller_set_page()
     }
 
     /* Show only the active page's scroller (and shadows), hide others */
-    for (int i = 0; i < DASH_MAX_PAGES; i++)
+    for (int i = 0; i < DASH_LIBRARY_PAGES; i++)
     {
         if (parsers[i] == NULL) continue;
         lv_obj_t *sc = parsers[i]->scroller;
@@ -1362,7 +1358,7 @@ void dash_scroller_set_page()
     rail_update_focus(false);
 
     /* Don't steal focus when tab bar navigation is active */
-    if (!dash_tab_nav_is_active())
+    if (!dash_tab_nav_is_active() && !dash_focus_in_menu())
     {
         dash_focus_set_final(lv_obj_get_child(rail, 0));
         if (child_cnt > 1)
@@ -1388,10 +1384,10 @@ void dash_scroller_init()
     selected_index = 1;
 
     lv_memset(parsers, 0, sizeof(parsers));
-    thumbnail_cache = lv_lru_create(thumbnail_cache_size, DASH_TILE_W * DASH_TILE_H * JPEG_BPP,
-                                    (lv_lru_free_t *)cache_free, NULL);
+    thumbnail_cache = lv_lru_create(thumbnail_cache_size, DASH_TILE_W * DASH_TILE_H * DASH_JPEG_BPP,
+                                    cache_free, NULL);
 
-    jpeg_decoder_init(JPEG_BPP * 8, 256);
+    jpeg_decoder_init(DASH_JPEG_BPP * 8, 256);
     _lv_ll_init(&jpeg_decomp_list, sizeof(jpeg_ll_value_t));
     lv_timer_create(jpeg_clear_timer, LV_DISP_DEF_REFR_PERIOD, NULL);
 
@@ -1419,156 +1415,71 @@ void dash_scroller_init()
     lv_obj_clear_flag(dots_container, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
 }
 
-void dash_scroller_scan_db()
+static void create_page(int index, const char *name)
 {
-    toml_table_t *paths = dash_search_paths;
-    toml_array_t *pages = toml_array_in(paths, "pages");
-    int dash_num_pages = LV_MIN(toml_array_nelem(pages), DASH_MAX_PAGES);
-    bool toml_has_favorites = false;
-    for (int i = 0; i < dash_num_pages; i++)
+    parse_handle_t *p = lv_mem_alloc(sizeof(*p));
+    lv_memset(p, 0, sizeof(*p));
+    parsers[index] = p;
+    strncpy(p->page_title, name, sizeof(p->page_title) - 1);
+    p->dirty = p->loading = true;
+    lv_obj_t *scroller = p->scroller = lv_obj_create(rail_wrap);
+    lv_obj_set_size(scroller, lv_obj_get_width(rail_wrap), lv_obj_get_height(rail_wrap));
+    lv_obj_set_pos(scroller, 0, 0);
+    lv_obj_set_style_bg_opa(scroller, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(scroller, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(scroller, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(scroller, 0, LV_PART_MAIN);
+    lv_obj_clear_flag(scroller, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(scroller, LV_OBJ_FLAG_HIDDEN);
+
+    /* Keep a navigation target for empty pages. */
+    title_t *t = lv_mem_alloc(sizeof(*t));
+    lv_memset(t, 0, sizeof(*t));
+    t->db_id = -1;
+    strcpy(t->title, "No item selected");
+    lv_obj_t *spacer = lv_obj_create(scroller);
+    spacer->user_data = t;
+    lv_obj_add_flag(spacer, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_size(spacer, 0, 0);
+    lv_group_add_obj(lv_group_get_default(), spacer);
+    lv_obj_add_event_cb(spacer, item_selection_callback, LV_EVENT_KEY, NULL);
+    lv_obj_add_event_cb(spacer, item_selection_callback, LV_EVENT_FOCUSED, NULL);
+    lv_obj_add_event_cb(spacer, item_deletion_callback, LV_EVENT_DELETE, NULL);
+}
+
+void dash_scroller_scan_db(void)
+{
+    toml_array_t *pages = toml_array_in(dash_search_paths, "pages");
+    int count = pages ? LV_MIN(toml_array_nelem(pages), DASH_MAX_PAGES) : 0;
+    char *names[DASH_MAX_PAGES] = {0};
+    bool has_favorites = false;
+    int insert_at = count;
+    for (int i = 0; i < count; ++i)
     {
-        toml_datum_t name_str = toml_string_in(toml_table_at(pages, i), "name");
-        if (name_str.ok && strcmp(name_str.u.s, "Favorites") == 0)
-            toml_has_favorites = true;
-    }
-    /* Keep one slot free for the built-in Favorites page. */
-    if (!toml_has_favorites && dash_num_pages >= DASH_MAX_PAGES)
-        dash_num_pages = DASH_MAX_PAGES - 1;
-
-
-    /* Clean up old parsers */
-    for (int i = 0; i < DASH_MAX_PAGES; i++)
-    {
-        if (parsers[i]) { lv_mem_free(parsers[i]); parsers[i] = NULL; }
-    }
-
-    lv_coord_t rail_h = lv_obj_get_height(rail_wrap);
-
-    for (int i = 0; i < dash_num_pages; i++)
-    {
-        parse_handle_t *parser = lv_mem_alloc(sizeof(parse_handle_t));
-        assert(parser);
-        parsers[i] = parser;
-        lv_memset(parser, 0, sizeof(parse_handle_t));
-
-        /* Get page name from TOML */
-        toml_datum_t name_str = toml_string_in(toml_table_at(pages, i), "name");
-        if (name_str.ok)
-        {
-            strncpy(parser->page_title, name_str.u.s, sizeof(parser->page_title) - 1);
-        }
-
-        /* Create the rail container for this page (absolute positioning, no flex) */
-        lv_obj_t *scroller = lv_obj_create(rail_wrap);
-        parser->scroller = scroller;
-        parser->tile = scroller;
-
-        lv_obj_update_layout(rail_wrap);
-        lv_coord_t wrap_w = lv_obj_get_width(rail_wrap);
-        lv_coord_t wrap_h = lv_obj_get_height(rail_wrap);
-        lv_obj_set_size(scroller, wrap_w, wrap_h);
-        lv_obj_set_pos(scroller, 0, 0);
-        lv_obj_set_style_bg_opa(scroller, LV_OPA_TRANSP, LV_PART_MAIN);
-        lv_obj_set_style_border_width(scroller, 0, LV_PART_MAIN);
-        lv_obj_set_style_pad_all(scroller, 0, LV_PART_MAIN);
-        lv_obj_set_style_radius(scroller, 0, LV_PART_MAIN);
-        lv_obj_clear_flag(scroller, LV_OBJ_FLAG_SCROLLABLE);
-
-        dash_printf(LEVEL_TRACE, "[INIT] Scroller page %d: wrap=%dx%d tile_h=%d\n",
-                    i, wrap_w, wrap_h, DASH_TILE_H);
-
-        /* Null item (always index 0, hidden) */
-        title_t *t = lv_mem_alloc(sizeof(title_t));
-        t->db_id = -1;
-        t->jpg_info = NULL;
-        strcpy(t->title, "No item selected");
-        lv_obj_t *null_item = lv_obj_create(scroller);
-        null_item->user_data = t;
-        lv_obj_add_flag(null_item, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_size(null_item, 0, 0);
-        lv_group_add_obj(lv_group_get_default(), null_item);
-        lv_obj_add_event_cb(null_item, item_selection_callback, LV_EVENT_KEY, NULL);
-        lv_obj_add_event_cb(null_item, item_selection_callback, LV_EVENT_FOCUSED, NULL);
-
-        /* Initially hide all but the first page */
-        if (i != page_current)
-        {
-            lv_obj_add_flag(scroller, LV_OBJ_FLAG_HIDDEN);
-        }
-
-        /* Start DB scan thread */
-        parser->db_scan_thread = SDL_CreateThread(db_scan_thread_f, "game_parser_thread", parser);
+        toml_datum_t name = toml_string_in(toml_table_at(pages, i), "name");
+        if (!name.ok) continue;
+        names[i] = name.u.s;
+        if (!strcmp(names[i], "Favorites")) has_favorites = true;
+        if (!strcmp(names[i], "Recent")) insert_at = i + 1;
     }
 
-    /* Built-in Favorites page, unless the TOML already defines one.
-     * Insert it after Recent so LB/RB order matches the tab bar. */
+    lv_obj_update_layout(rail_wrap);
+    int next = 0;
+    for (int i = 0; i <= count; ++i)
     {
-        bool has_favorites = toml_has_favorites;
-        for (int i = 0; i < dash_num_pages; i++)
+        if (!has_favorites && i == insert_at) create_page(next++, "Favorites");
+        if (i < count && names[i])
         {
-            if (parsers[i] && strcmp(parsers[i]->page_title, "Favorites") == 0)
-                has_favorites = true;
-        }
-        if (!has_favorites && dash_num_pages < DASH_MAX_PAGES)
-        {
-            int i = dash_num_pages;
-            for (int pidx = 0; pidx < dash_num_pages; pidx++)
-            {
-                if (parsers[pidx] && strcmp(parsers[pidx]->page_title, "Recent") == 0)
-                {
-                    i = pidx + 1;
-                    break;
-                }
-            }
-            for (int shift = dash_num_pages; shift > i; shift--)
-                parsers[shift] = parsers[shift - 1];
-            if (page_current >= i)
-                page_current++;
-
-            parse_handle_t *parser = lv_mem_alloc(sizeof(parse_handle_t));
-            assert(parser);
-            parsers[i] = parser;
-            lv_memset(parser, 0, sizeof(parse_handle_t));
-            strncpy(parser->page_title, "Favorites", sizeof(parser->page_title) - 1);
-
-            lv_obj_t *scroller = lv_obj_create(rail_wrap);
-            parser->scroller = scroller;
-            parser->tile = scroller;
-            lv_obj_update_layout(rail_wrap);
-            lv_coord_t wrap_w = lv_obj_get_width(rail_wrap);
-            lv_coord_t wrap_h = lv_obj_get_height(rail_wrap);
-            lv_obj_set_size(scroller, wrap_w, wrap_h);
-            lv_obj_set_pos(scroller, 0, 0);
-            lv_obj_set_style_bg_opa(scroller, LV_OPA_TRANSP, LV_PART_MAIN);
-            lv_obj_set_style_border_width(scroller, 0, LV_PART_MAIN);
-            lv_obj_set_style_pad_all(scroller, 0, LV_PART_MAIN);
-            lv_obj_set_style_radius(scroller, 0, LV_PART_MAIN);
-            lv_obj_clear_flag(scroller, LV_OBJ_FLAG_SCROLLABLE);
-
-            title_t *t = lv_mem_alloc(sizeof(title_t));
-            t->db_id = -1;
-            t->jpg_info = NULL;
-            strcpy(t->title, "No item selected");
-            lv_obj_t *null_item = lv_obj_create(scroller);
-            null_item->user_data = t;
-            lv_obj_add_flag(null_item, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_set_size(null_item, 0, 0);
-            lv_group_add_obj(lv_group_get_default(), null_item);
-            lv_obj_add_event_cb(null_item, item_selection_callback, LV_EVENT_KEY, NULL);
-            lv_obj_add_event_cb(null_item, item_selection_callback, LV_EVENT_FOCUSED, NULL);
-
-            if (i != page_current)
-                lv_obj_add_flag(scroller, LV_OBJ_FLAG_HIDDEN);
-
-            parser->db_scan_thread = SDL_CreateThread(db_scan_thread_f, "game_parser_thread", parser);
+            create_page(next++, names[i]);
+            lv_mem_free(names[i]);
         }
     }
-
-    /* Point rail to the current page's scroller */
-    if (parsers[page_current])
-    {
-        rail = parsers[page_current]->scroller;
-    }
+    page_current = LV_CLAMP(0, page_current, next - 1);
+    rail = parsers[page_current]->scroller;
+    startup_select = true;
+    scan.page = -1;
+    scan_timer = lv_timer_create(scan_tick, LV_DISP_DEF_REFR_PERIOD, NULL);
+    lv_timer_ready(scan_timer);
 }
 
 void dash_scroller_clear_empty_label(void)
@@ -1584,7 +1495,13 @@ void dash_scroller_restore_focus(void)
      * tab nav to the same page. */
     if (!rail) return;
     int child_cnt = lv_obj_get_child_cnt(rail);
-    if (child_cnt <= 1) return;
+    if (child_cnt <= 1)
+    {
+        selected_index = 0;
+        dash_focus_set_final(lv_obj_get_child(rail, 0));
+        dash_focus_change(lv_obj_get_child(rail, 0));
+        return;
+    }
     /* selected_index may have been corrupted by LVGL focus cycling during
      * tab nav — use the saved origin value instead. */
     extern int tab_nav_origin_sel;
@@ -1597,23 +1514,23 @@ void dash_scroller_restore_focus(void)
     lv_obj_t *tile = lv_obj_get_child(rail, selected_index);
     if (tile)
         dash_focus_change(tile);
+    rail_update_focus(false);
 }
 
 void dash_scroller_set_page_index(int index)
 {
     int page_count = dash_scroller_get_page_count();
     if (index < 0 || index >= page_count) return;
+    startup_select = false;
     page_current = index;
     selected_index = 1;
     dash_scroller_set_page();
     dash_scroller_sync_tab();
-    dash_update_meta("", "");
-    dash_update_hero_counter(0, 0);
 }
 
 const char *dash_scroller_get_title(int index)
 {
-    if (index >= DASH_MAX_PAGES || parsers[index] == NULL) return NULL;
+    if (index < 0 || index >= DASH_LIBRARY_PAGES || parsers[index] == NULL) return NULL;
     return parsers[index]->page_title;
 }
 
@@ -1627,7 +1544,7 @@ const char *dash_scroller_get_current_title(void)
 int dash_scroller_get_page_count()
 {
     int cnt = 0;
-    for (int i = 0; i < DASH_MAX_PAGES; i++)
+    for (int i = 0; i < DASH_LIBRARY_PAGES; i++)
     {
         if (parsers[i]) cnt = i + 1;
     }
@@ -1650,84 +1567,9 @@ bool dash_scroller_get_sort_value(const char *page_title, int *sort_value)
     return true;
 }
 
-struct resort_param
-{
-    int sort_index;
-    lv_obj_t **sorted_objs;
-};
-
-static int resort_page_callback(void *param, int argc, char **argv, char **azColName)
-{
-    (void)azColName; (void)argc;
-    assert(argc == 1);
-
-    struct resort_param *p = param;
-    lv_obj_t *scroller = p->sorted_objs[0];
-    int db_id = atoi(argv[0]);
-    lv_task_handler();
-    for (unsigned int i = 1; i < lv_obj_get_child_cnt(scroller); i++)
-    {
-        lv_obj_t *item_container = lv_obj_get_child(scroller, i);
-        title_t *t = item_container->user_data;
-        if (t->db_id == db_id)
-        {
-            p->sorted_objs[p->sort_index] = item_container;
-            p->sort_index++;
-            return 0;
-        }
-    }
-    assert(0);
-    return 0;
-}
-
 void dash_scroller_resort_page(const char *page_title)
 {
-    char cmd[SQL_MAX_COMMAND_LEN];
-    int sort_index;
-    if (page_title && (strcmp(page_title, "Favorites") == 0 || strcmp(page_title, "Recent") == 0))
-    {
-        dash_scroller_reload_page(page_title);
-        return;
-    }
-    if (dash_scroller_get_sort_value(page_title, &sort_index) == false) return;
-
-    lv_obj_t *scroller = NULL;
-    for (int i = 0; i < DASH_MAX_PAGES; i++)
-    {
-        if (parsers[i] == NULL) continue;
-        if (strcmp(page_title, parsers[i]->page_title) == 0)
-        {
-            scroller = parsers[i]->scroller;
-            break;
-        }
-    }
-    assert(scroller);
-
-    if (lv_obj_get_child_cnt(scroller) <= 1) return;
-
-    const char *sort_by, *order_by;
-    dash_scroller_get_sort_strings(sort_index, &sort_by, &order_by);
-
-    lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_GET_SORTED_LIST, SQL_TITLE_DB_ID, page_title, sort_by, order_by);
-
-    int child_cnt = lv_obj_get_child_cnt(scroller);
-    struct resort_param *p = lv_mem_alloc(sizeof(struct resort_param));
-    p->sort_index = 1;
-    p->sorted_objs = lv_mem_alloc(sizeof(lv_obj_t *) * child_cnt);
-    lv_memset(p->sorted_objs, 0, sizeof(lv_obj_t *) * child_cnt);
-    p->sorted_objs[0] = scroller;
-
-    db_command_with_callback(cmd, resort_page_callback, p);
-    for (int i = 1; i < child_cnt; i++)
-    {
-        scroller->spec_attr->children[i] = p->sorted_objs[i];
-        /* Update cached rail_index after reorder */
-        title_t *t = p->sorted_objs[i]->user_data;
-        t->rail_index = i;
-    }
-    lv_mem_free(p->sorted_objs);
-    lv_mem_free(p);
-    lv_obj_mark_layout_as_dirty(scroller);
+    dash_scroller_reload_page(page_title);
 }
 
 /* ── Remote debug accessors ── */

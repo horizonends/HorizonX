@@ -5,7 +5,6 @@
 
 static sqlite3 *db = NULL;
 static SDL_mutex *db_mutex;
-static int item_index;
 
 static const char *no_meta = "No Meta-Data";
 static const char *no_id = "00000000";
@@ -240,7 +239,6 @@ bool db_rebuild(toml_table_t *paths)
     int rc;
 
     assert(db);
-    item_index = 0;
     db_rebuild_scanned_items = 0;
 
     // Create the tables if they dont exists
@@ -278,7 +276,9 @@ bool db_rebuild(toml_table_t *paths)
             // Check folder for folders containing "default.xbe"
             dash_printf(LEVEL_TRACE, "[DB] Scanning page='%s' path='%s'\n", name_str.u.s, path_str.u.s);
             parse_folder(name_str.u.s, path_str.u.s, "default.xbe");
+            lv_mem_free(path_str.u.s);
         }
+        lv_mem_free(name_str.u.s);
     }
     return true;
 }
@@ -298,15 +298,14 @@ bool db_rebuild_page(toml_table_t *config, const char *page_name)
     dash_printf(LEVEL_TRACE, "[DB] Deleting entries for page '%s'\n", page_name);
     db_command_with_callback(cmd, NULL, NULL);
 
-    /* Create tables if needed */
-    sqlite3_exec(db, SQL_TITLE_CREATE_TABLE, NULL, 0, NULL);
-
     /* Find and scan only the matching page */
     for (int page = 0; page < num_pages; page++)
     {
         toml_datum_t name_str = toml_string_in(toml_table_at(pages, page), "name");
-        if (!name_str.ok || strcmp(name_str.u.s, page_name) != 0)
-            continue;
+        if (!name_str.ok) continue;
+        bool match = !strcmp(name_str.u.s, page_name);
+        lv_mem_free(name_str.u.s);
+        if (!match) continue;
 
         toml_array_t *paths = toml_array_in(toml_table_at(pages, page), "paths");
         int num_paths = (paths) ? toml_array_nelem(paths) : 0;
@@ -319,6 +318,7 @@ bool db_rebuild_page(toml_table_t *config, const char *page_name)
             if (!path_str.ok) continue;
             dash_printf(LEVEL_TRACE, "[DB] Rescan page='%s' path='%s'\n", page_name, path_str.u.s);
             parse_folder(page_name, path_str.u.s, "default.xbe");
+            lv_mem_free(path_str.u.s);
         }
         break;
     }
@@ -535,14 +535,11 @@ static void parse_folder(const char *page_title, const char *folderPath, const c
             strcpy(overview, no_meta);
 
         
-        // Insert it into the database
-        char item_index_str[8];
+        // SQLite assigns the INTEGER PRIMARY KEY across all library and Recent rows.
         char rating_str[8];
-        lv_snprintf(item_index_str, sizeof(item_index_str), "%d", item_index++);
         lv_snprintf(rating_str, sizeof(rating_str), "%1.1f", rating);
 
         db_insert(SQL_TITLE_INSERT, SQL_TITLE_INSERT_CNT, SQL_TITLE_INSERT_FORMAT,
-            item_index_str,
             title_id,
             title,
             filePath,
