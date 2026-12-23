@@ -230,6 +230,7 @@ bool db_init(char *err_msg, int err_msg_len)
 
     dash_favorites_init();
     dash_hidden_init();
+    dash_theme_init();
 
     return !need_game_rebuild;
 }

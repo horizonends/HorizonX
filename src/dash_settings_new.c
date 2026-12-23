@@ -464,6 +464,18 @@ static void build_display(lv_obj_t *body)
     create_cycle_row(body, "Library view",
         "Rail stays the default. Grid and list scan a large library faster.",
         &dash_settings.library_view, view_labels, 3, false);
+
+    static const char *theme_labels[12];
+    int theme_count = dash_theme_count();
+    if (theme_count > 12) theme_count = 12;
+    for (int i = 0; i < theme_count; i++)
+        theme_labels[i] = dash_theme_label(i);
+    create_cycle_row(body, "Theme",
+        "Drop a folder with theme.toml into the HorizonX themes directory.",
+        dash_theme_index_ptr(), theme_labels, theme_count, false);
+    create_toggle_row(body, "Custom wallpaper",
+        "Show wallpaper.jpg from the theme folder or the HorizonX data folder.",
+        dash_theme_wallpaper_ptr(), false);
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -854,8 +866,10 @@ static void settings_on_close(void)
     /* Restore unapplied network changes before saving */
     net_restore_snapshot();
     dash_settings_apply(false);
+    dash_theme_save();
     dash_statusbar_refresh();
     dash_scroller_apply_view();
+    dash_theme_apply();
 }
 
 static const dash_panel_section_t settings_sections[] = {
