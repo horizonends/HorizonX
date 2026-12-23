@@ -103,10 +103,16 @@ static bool check_path_toml(char *err_msg, int err_msg_len)
     return true;
 }
 
+bool dash_focus_in_menu(void)
+{
+    return focus_stack_index > 0;
+}
+
 void dash_focus_set_final(lv_obj_t *focus)
 {
     // Make sure the item is in our input group
-    lv_group_add_obj(lv_group_get_default(), focus);
+    if (lv_obj_get_group(focus) != lv_group_get_default())
+        lv_group_add_obj(lv_group_get_default(), focus);
     focus_stack[0] = focus;
 
 }
@@ -353,6 +359,25 @@ static void tab_bar_create_old_style(lv_obj_t *bar)
     }
 }
 
+static void render_accent_pills(void)
+{
+    for (int state = PILL_ACTIVE; state <= PILL_FOCUSED; ++state)
+    {
+        prerender_pill_t *pill = &tab_pills[state];
+        if (pill->left.data)
+        {
+            lv_img_cache_invalidate_src(&pill->left);
+            lv_img_cache_invalidate_src(&pill->right);
+            lv_mem_free((void *)pill->left.data);
+            lv_mem_free((void *)pill->right.data);
+            lv_mem_free((void *)pill->mid.data);
+        }
+        bool active = state == PILL_ACTIVE;
+        dash_prerender_pill(pill, pill_height, PILL_BORDER, dash_accent_color,
+                            active ? 31 : 51, dash_accent_color, active ? 77 : 128);
+    }
+}
+
 static void tab_bar_create_3slice(lv_obj_t *bar)
 {
     /* Measure real pill height from a temp old-style pill */
@@ -369,10 +394,7 @@ static void tab_bar_create_3slice(lv_obj_t *bar)
     }
 
     /* Pre-render pills for all 3 states */
-    dash_prerender_pill(&tab_pills[PILL_ACTIVE], pill_height, PILL_BORDER,
-                        dash_accent_color, 31, dash_accent_color, 77);
-    dash_prerender_pill(&tab_pills[PILL_FOCUSED], pill_height, PILL_BORDER,
-                        dash_accent_color, 51, dash_accent_color, 128);
+    render_accent_pills();
     dash_prerender_pill(&tab_pills[PILL_INACTIVE], pill_height, 0,
                         lv_color_black(), 0, lv_color_black(), 0);
 
@@ -517,6 +539,18 @@ static void tab_bar_update(void)
     {
         tab_pill_set_state(i, (i == current_tab) ? 0 : -1);
     }
+}
+
+void dash_refresh_accent(lv_color_t color)
+{
+    dash_styles_set_accent(color);
+    dash_backdrop_refresh_accent();
+#if !USE_OLD_STYLE_PILLS
+    render_accent_pills();
+#endif
+    tab_bar_update();
+    lv_obj_set_style_text_color(hero_eyebrow, color, LV_PART_MAIN);
+    lv_obj_report_style_change(NULL);
 }
 
 void dash_set_tab(int tab_index)
@@ -685,7 +719,10 @@ void dash_tab_bar_exit_nav(bool cancel)
     }
     else
     {
-        /* Same tab — restore focus without resetting selection or re-snapping */
+        /* Previewing another tab may have changed the rail. Restore the exact
+         * originating page, including Homebrew on the shared Apps tab. */
+        if (tab_nav_origin_page != dash_scroller_get_page_current())
+            dash_scroller_set_page_index(tab_nav_origin_page);
         dash_scroller_restore_focus();
         tab_nav_active = false;
         tab_bar_update();
@@ -881,10 +918,9 @@ void dash_create()
 
     /* Create the scrollers for gameart */
     dash_scroller_init();
-    dash_theme_show_wallpaper();
-
-    /* dash_scroller_init has threads. Use lvgl locks now */
+    /* Page creation and publication run under the LVGL lock. */
     lvgl_getlock();
+    dash_theme_attach(bg);
     dash_scroller_scan_db();
     dash_scroller_set_page();
 
@@ -904,7 +940,7 @@ void dash_create()
 
     /* Initial tab — sync with startup page */
     {
-        const char *page_title = dash_scroller_get_title(dash_settings.startup_page_index);
+        const char *page_title = dash_scroller_get_current_title();
         if (page_title)
         {
             if (strcmp(page_title, "Recent") == 0)            dash_set_tab(0);
