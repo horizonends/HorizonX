@@ -14,6 +14,7 @@ static const dash_panel_config_t *cfg = NULL;
 static lv_obj_t *panel_overlay = NULL;
 static lv_obj_t *panel_card = NULL;
 static lv_obj_t *panel_body = NULL;
+static lv_obj_t *nav_title;
 static lv_obj_t *nav_items[DASH_PANEL_MAX_SECTIONS];
 
 /* ── Right stick scroll ── */
@@ -75,6 +76,16 @@ static void update_nav(void)
     }
 }
 
+/* Settings supplies language keys. Plain labels from other panels pass
+ * through unchanged, including the labels in the status snapshot. */
+void dash_panel_refresh_labels(void)
+{
+    if (!cfg || !nav_title) return;
+    lv_label_set_text(nav_title, cfg->nav_title ? dash_tr(cfg->nav_title) : "MENU");
+    for (int i = 0; i < cfg->section_count && i < DASH_PANEL_MAX_SECTIONS; ++i)
+        lv_label_set_text(lv_obj_get_child(nav_items[i], 1), dash_tr(cfg->sections[i].label));
+}
+
 /* ── Body rebuild ── */
 void dash_panel_rebuild_body(void)
 {
@@ -101,6 +112,7 @@ void dash_panel_close(void)
     panel_overlay = NULL;
     panel_card = NULL;
     panel_body = NULL;
+    nav_title = NULL;
     cfg = NULL;
 
     if (scroll_timer) {
@@ -224,9 +236,8 @@ void dash_panel_open(const dash_panel_config_t *config)
     lv_obj_clear_flag(nav, LV_OBJ_FLAG_SCROLLABLE);
 
     /* Nav title */
-    lv_obj_t *nav_title = lv_label_create(nav);
+    nav_title = lv_label_create(nav);
     lv_obj_add_style(nav_title, &eyebrow_style, LV_PART_MAIN);
-    lv_label_set_text(nav_title, cfg->nav_title ? cfg->nav_title : "MENU");
     lv_obj_set_style_pad_bottom(nav_title, 4, LV_PART_MAIN);
 
     /* Optional subtitle */
@@ -256,10 +267,12 @@ void dash_panel_open(const dash_panel_config_t *config)
         lv_obj_set_style_text_font(icon, &dash_font_ui_14, LV_PART_MAIN);
 
         lv_obj_t *lbl = lv_label_create(item);
-        lv_label_set_text(lbl, cfg->sections[i].label ? cfg->sections[i].label : "");
+        lv_obj_set_flex_grow(lbl, 1);
+        lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
 
         nav_items[i] = item;
     }
+    dash_panel_refresh_labels();
     update_nav();
 
     /* Right body (scrollable) */
@@ -314,13 +327,13 @@ static int panel_snapshot(char *buf, int size)
     int pos = 0;
     pos += dash_snapshot_printf(buf + pos, size - pos, "[panel]\n");
     pos += dash_snapshot_printf(buf + pos, size - pos, "title=\"%s\"\n",
-                    cfg->nav_title ? cfg->nav_title : "?");
+                    cfg->nav_title ? dash_tr(cfg->nav_title) : "?");
     pos += dash_snapshot_printf(buf + pos, size - pos, "focus=%s\n",
                     right_focused ? "content" : "nav");
     pos += dash_snapshot_printf(buf + pos, size - pos, "sections=");
     for (int i = 0; i < cfg->section_count && pos < size - 1; i++) {
         pos += dash_snapshot_printf(buf + pos, size - pos, "%s\"%s\"",
-                        i > 0 ? ", " : "", cfg->sections[i].label);
+                        i > 0 ? ", " : "", dash_tr(cfg->sections[i].label));
         if (i == active_section)
             pos += dash_snapshot_printf(buf + pos, size - pos, " [ACTIVE]");
     }

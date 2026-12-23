@@ -46,13 +46,14 @@ static lv_obj_t *create_setting_row_new(lv_obj_t *parent, const char *label_text
     lv_obj_t *lbl = lv_label_create(left);
     lv_obj_set_style_text_font(lbl, &dash_font_ui_16, LV_PART_MAIN);
     lv_obj_set_style_text_color(lbl, EF_FG, LV_PART_MAIN);
+    lv_obj_set_width(lbl, lv_pct(100));
     lv_label_set_text(lbl, label_text);
 
     if (desc_text) {
         lv_obj_t *desc = lv_label_create(left);
         lv_obj_set_style_text_font(desc, &dash_font_ui_12, LV_PART_MAIN);
         lv_obj_set_style_text_color(desc, EF_FG_MUTED, LV_PART_MAIN);
-        lv_obj_set_width(desc, 360);
+        lv_obj_set_width(desc, lv_pct(100));
         lv_label_set_text(desc, desc_text);
         lv_label_set_long_mode(desc, LV_LABEL_LONG_WRAP);
     }
@@ -79,6 +80,7 @@ static void section_header(lv_obj_t *body, const char *title_text, const char *s
 
     lv_obj_t *sub = lv_label_create(body);
     lv_obj_add_style(sub, &body_muted_style, LV_PART_MAIN);
+    lv_obj_set_width(sub, lv_pct(100));
     lv_label_set_text(sub, sub_text);
     lv_obj_set_style_pad_bottom(sub, 16, LV_PART_MAIN);
 }
@@ -433,24 +435,24 @@ static void build_display(lv_obj_t *body)
     section_header(body, dash_tr("set.display"), dash_tr("set.display_sub"));
     reset_toggle_rows();
 
-    create_text_row(body, "Test field",
-        "Editable text input (press A to edit).",
+    create_text_row(body, dash_tr("set.test"),
+        dash_tr("set.test_desc"),
         test_text_buf, sizeof(test_text_buf), true);
 
-    create_toggle_row(body, "Animated background",
-        "GPU-rendered ambient gradient under the rail.",
+    create_toggle_row(body, dash_tr("set.background"),
+        dash_tr("set.background_desc"),
         &dash_settings.animated_background, false);
-    create_toggle_row(body, "Backdrop blur",
-        "Use selected game's boxart as a blurred backdrop.",
+    create_toggle_row(body, dash_tr("set.blur"),
+        dash_tr("set.blur_desc"),
         &dash_settings.backdrop_blur, false);
-    create_toggle_row(body, "Tile parallax",
-        "Subtle depth on the focused tile.",
+    create_toggle_row(body, dash_tr("set.parallax"),
+        dash_tr("set.parallax_desc"),
         &dash_settings.tile_parallax, false);
-    create_toggle_row(body, "Film grain",
-        "Overlay noise for texture.",
+    create_toggle_row(body, dash_tr("set.grain"),
+        dash_tr("set.grain_desc"),
         &dash_settings.film_grain, false);
-    create_toggle_row(body, "Disable VSync",
-        "Unlocks frame rate. May cause tearing.",
+    create_toggle_row(body, dash_tr("set.vsync"),
+        dash_tr("set.vsync_desc"),
         &dash_settings.disable_vsync, false);
 
     static const char *view_labels[3];
@@ -458,7 +460,7 @@ static void build_display(lv_obj_t *body)
     view_labels[1] = dash_tr("view.grid");
     view_labels[2] = dash_tr("view.list");
     create_cycle_row(body, dash_tr("set.library_view"),
-        "Rail stays the default. Grid and list scan a large library faster.",
+        dash_tr("set.view_desc"),
         &dash_settings.library_view, view_labels, 3, false);
 
     static const char *theme_labels[12];
@@ -466,10 +468,10 @@ static void build_display(lv_obj_t *body)
     for (int i = 0; i < theme_count; i++)
         theme_labels[i] = dash_theme_label(i);
     create_cycle_row(body, dash_tr("set.theme"),
-        "Drop a folder with theme.toml into the HorizonX themes directory.",
+        dash_tr("set.theme_desc"),
         dash_theme_index_ptr(), theme_labels, theme_count, false);
     create_toggle_row(body, dash_tr("set.wallpaper"),
-        "Show wallpaper.jpg from the theme folder or the HorizonX data folder.",
+        dash_tr("set.wallpaper_desc"),
         dash_theme_wallpaper_ptr(), false);
 }
 
@@ -645,12 +647,12 @@ static void edit_smb_password(void)
 
 static void build_network(lv_obj_t *body)
 {
-    section_header(body, dash_tr("set.network"), "IP configuration and FTP server.");
+    section_header(body, dash_tr("set.network"), dash_tr("set.network_desc"));
     reset_toggle_rows();
 
     /* FTP Server toggle — runtime start/stop */
     create_toggle_row_cb(body, dash_tr("set.ftp"),
-        "Port 21 " LV_SYMBOL_DUMMY " user: xbox " LV_SYMBOL_DUMMY " pass: xbox",
+        dash_tr("set.ftp_desc"),
         &dash_settings.ftp_enabled, on_ftp_toggle, true);
 
     /* Status */
@@ -659,34 +661,34 @@ static void build_network(lv_obj_t *body)
 
     char status[48];
     if (info.link_up)
-        lv_snprintf(status, sizeof(status), "Connected (%s)", info.dhcp_active ? "DHCP" : "Static");
+        lv_snprintf(status, sizeof(status), "%s (%s)", dash_tr("set.connected"), info.dhcp_active ? "DHCP" : dash_tr("set.static"));
     else
-        lv_snprintf(status, sizeof(status), "Disconnected");
-    create_readout_new(body, "Status", status, false);
+        lv_snprintf(status, sizeof(status), "%s", dash_tr("set.disconnected"));
+    create_readout_new(body, dash_tr("set.status"), status, false);
 
     /* DHCP toggle */
     create_toggle_row_cb(body, "DHCP",
-        "Automatic IP assignment from router.",
+        dash_tr("set.dhcp_desc"),
         &dash_settings.dhcp_enabled, on_dhcp_toggle, false);
 
     /* IP / Subnet / Gateway — always visible.
      * DHCP on: shows live values, read-only (skipped in navigation).
      * DHCP off: editable with numeric keyboard. */
-    create_numeric_text_row(body, "IP Address", NULL,
+    create_numeric_text_row(body, dash_tr("set.ip"), NULL,
         dash_settings.static_ip, sizeof(dash_settings.static_ip), false);
     net_static_ip_row = toggle_row_count - 1;
 
-    create_numeric_text_row(body, "Subnet Mask", NULL,
+    create_numeric_text_row(body, dash_tr("set.mask"), NULL,
         dash_settings.static_mask, sizeof(dash_settings.static_mask), false);
     net_static_mask_row = toggle_row_count - 1;
 
-    create_numeric_text_row(body, "Gateway", NULL,
+    create_numeric_text_row(body, dash_tr("set.gateway"), NULL,
         dash_settings.static_gateway, sizeof(dash_settings.static_gateway), false);
     net_static_gw_row = toggle_row_count - 1;
 
     /* Custom DNS toggle */
-    create_toggle_row_cb(body, "Custom DNS",
-        "Override automatic DNS servers.",
+    create_toggle_row_cb(body, dash_tr("set.dns"),
+        dash_tr("set.dns_desc"),
         &dash_settings.custom_dns, on_dns_toggle, false);
 
     /* DNS fields — hidden when custom DNS off */
@@ -698,25 +700,25 @@ static void build_network(lv_obj_t *body)
     net_dns2_row = toggle_row_count - 1;
 
     /* Apply button */
-    create_action_row(body, "Apply Network Settings",
-        "Save and apply changes now.", on_apply_network, false);
+    create_action_row(body, dash_tr("set.apply"),
+        dash_tr("set.apply_desc"), on_apply_network, false);
 
     /* Link speed at the bottom */
     char speed[16];
     lv_snprintf(speed, sizeof(speed), "%d Mbps", info.link_speed_mbps);
-    create_readout_new(body, "Link Speed", speed, false);
+    create_readout_new(body, dash_tr("set.speed"), speed, false);
 
-    create_text_row(body, "SMB server",
-        "PC or NAS address for the network library.",
+    create_text_row(body, dash_tr("set.smb_server"),
+        dash_tr("set.smb_server_desc"),
         dash_smb_server_buf(), dash_smb_buf_size(), false);
-    create_text_row(body, "SMB share",
-        "Share name that holds the game folders.",
+    create_text_row(body, dash_tr("set.smb_share"),
+        dash_tr("set.smb_share_desc"),
         dash_smb_share_buf(), dash_smb_buf_size(), false);
-    create_text_row(body, "SMB user",
-        "Leave blank for a guest share.",
+    create_text_row(body, dash_tr("set.smb_user"),
+        dash_tr("set.smb_user_desc"),
         dash_smb_user_buf(), dash_smb_buf_size(), false);
-    create_action_row(body, "SMB password",
-        "Enter a replacement password or confirm an empty entry to clear it.",
+    create_action_row(body, dash_tr("set.smb_password"),
+        dash_tr("set.smb_password_desc"),
         edit_smb_password, false);
 
     /* Set initial visibility and read-only state */
@@ -750,19 +752,19 @@ static void build_audio(lv_obj_t *body)
 {
     static const char *volume_labels[] = { "0", "25", "50", "75", "100" };
 
-    section_header(body, dash_tr("set.audio"), "Sound configuration.");
+    section_header(body, dash_tr("set.audio"), dash_tr("set.audio_desc"));
     reset_toggle_rows();
 
     create_toggle_row(body, dash_tr("set.ui_sounds"), NULL,
         &dash_settings.ui_sounds, true);
-    create_cycle_row(body, "UI volume",
-        "Used when UI sound effects are enabled.",
+    create_cycle_row(body, dash_tr("set.ui_volume"),
+        dash_tr("set.ui_volume_desc"),
         &ui_volume_choice, volume_labels, 5, false);
     create_toggle_row_cb(body, dash_tr("set.music"),
-        "Play horizonx.wav from the focused game folder. Off until you enable it.",
+        dash_tr("set.music_desc"),
         dash_music_enabled_ptr(), on_music_changed, false);
-    create_cycle_row(body, "Music volume",
-        "Separate from UI sound volume.",
+    create_cycle_row(body, dash_tr("set.music_volume"),
+        dash_tr("set.music_volume_desc"),
         &music_volume_choice, volume_labels, 5, false);
 }
 
@@ -789,30 +791,42 @@ static void edit_parental_password(void)
     dash_parental_setup(NULL);
 }
 
+static void language_changed(void)
+{
+    int selected = toggle_row_selected;
+    dash_panel_refresh_labels();
+    dash_panel_rebuild_body();
+    if (selected < toggle_row_count)
+    {
+        toggle_row_selected = selected;
+        lv_obj_scroll_to_view(toggle_rows[selected].row, LV_ANIM_OFF);
+    }
+}
+
 static void build_system(lv_obj_t *body)
 {
-    section_header(body, dash_tr("set.system"), "Dashboard behavior.");
+    section_header(body, dash_tr("set.system"), dash_tr("set.system_desc"));
     reset_toggle_rows();
 
     /* Default page is a readout for now (cycle needs more work) */
     const char *page_name = dash_scroller_get_title(dash_settings.startup_page_index);
-    create_readout_new(body, "Default page", page_name ? page_name : "N/A", true);
+    create_readout_new(body, dash_tr("set.default_page"), page_name ? page_name : "N/A", true);
 
-    create_toggle_row(body, "FPS overlay",
-        "Developer readout in status bar.",
+    create_toggle_row(body, dash_tr("set.fps"),
+        dash_tr("set.fps_desc"),
         &dash_settings.show_fps_overlay, false);
-    create_toggle_row(body, "Controller hints",
-        "Bottom bar A/B/X/Y prompts.",
+    create_toggle_row(body, dash_tr("set.hints"),
+        dash_tr("set.hints_desc"),
         &dash_settings.show_controller_hints, false);
-    create_toggle_row(body, "Autolaunch DVD", NULL,
+    create_toggle_row(body, dash_tr("set.dvd"), NULL,
         &dash_settings.auto_launch_dvd, false);
-    create_toggle_row(body, "Fahrenheit display", NULL,
+    create_toggle_row(body, dash_tr("set.fahrenheit"), NULL,
         &dash_settings.use_fahrenheit, false);
     create_toggle_row(body, dash_tr("set.hidden"),
-        "Include games hidden from the library.",
+        dash_tr("set.hidden_desc"),
         &show_hidden_choice, false);
     create_action_row(body, dash_tr("set.parental"),
-        "Set or change the password used to unlock games and Settings.",
+        dash_tr("set.parental_desc"),
         edit_parental_password, false);
 
     static const char *lang_labels[4];
@@ -823,6 +837,8 @@ static void build_system(lv_obj_t *body)
     create_cycle_row(body, dash_tr("set.language"),
         dash_tr("set.language_desc"),
         dash_lang_index_ptr(), lang_labels, lang_count, false);
+    if (toggle_row_count && toggle_rows[toggle_row_count - 1].cycle_value == dash_lang_index_ptr())
+        toggle_rows[toggle_row_count - 1].on_change = language_changed;
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -830,28 +846,28 @@ static void build_system(lv_obj_t *body)
  * ══════════════════════════════════════════════════════════════════ */
 static void build_backup(lv_obj_t *body)
 {
-    section_header(body, dash_tr("set.backup"), "Back up game saves to a remote server.");
+    section_header(body, dash_tr("set.backup"), dash_tr("set.backup_desc"));
     reset_toggle_rows();
 
     if (dash_settings.backup_server[0])
-        create_readout_new(body, "Server", dash_settings.backup_server, true);
+        create_readout_new(body, dash_tr("set.server"), dash_settings.backup_server, true);
     else
-        create_readout_new(body, "Server", "Not configured", true);
+        create_readout_new(body, dash_tr("set.server"), dash_tr("set.unset"), true);
 
     char port_str[8];
     lv_snprintf(port_str, sizeof(port_str), "%d", dash_settings.backup_port);
-    create_readout_new(body, "Port", port_str, false);
+    create_readout_new(body, dash_tr("set.port"), port_str, false);
 
-    create_toggle_row(body, "Backup on startup",
-        "Run backup when dashboard starts.",
+    create_toggle_row(body, dash_tr("set.on_start"),
+        dash_tr("set.on_start_desc"),
         &dash_settings.backup_on_start, false);
-    create_toggle_row(body, "Backup before launch",
-        "Back up saves before launching a game.",
+    create_toggle_row(body, dash_tr("set.on_launch"),
+        dash_tr("set.on_launch_desc"),
         &dash_settings.backup_before_launch, false);
 
     const char *status = dash_backup_get_status();
-    create_readout_new(body, "Last backup", dash_backup_get_last_time(), false);
-    create_readout_new(body, "Status", status ? status : "Never run", false);
+    create_readout_new(body, dash_tr("set.last_backup"), dash_backup_get_last_time(), false);
+    create_readout_new(body, dash_tr("set.status"), status ? status : dash_tr("set.never"), false);
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -859,7 +875,7 @@ static void build_backup(lv_obj_t *body)
  * ══════════════════════════════════════════════════════════════════ */
 static void build_hardware(lv_obj_t *body)
 {
-    section_header(body, "Hardware", "Console hardware information.");
+    section_header(body, dash_tr("set.hardware"), dash_tr("set.hardware_desc"));
 
 #ifdef NXDK
     ULONG type = 0;
@@ -869,29 +885,29 @@ static void build_hardware(lv_obj_t *body)
     lv_snprintf(kernel_str, sizeof(kernel_str), "%d.%d.%d.%d",
                 XboxKrnlVersion.Major, XboxKrnlVersion.Minor,
                 XboxKrnlVersion.Build, XboxKrnlVersion.Qfe);
-    create_readout_new(body, "Kernel", kernel_str, true);
+    create_readout_new(body, dash_tr("set.kernel"), kernel_str, true);
 
     /* Console version */
-    create_readout_new(body, "Console Version", xbox_get_verion(), false);
+    create_readout_new(body, dash_tr("set.console"), xbox_get_verion(), false);
 
     /* Video encoder */
-    create_readout_new(body, "Video Encoder", get_encoder_str(), false);
+    create_readout_new(body, dash_tr("set.encoder"), get_encoder_str(), false);
 
     /* Video region */
     ULONG av_region = 0;
     ExQueryNonVolatileSetting(XC_FACTORY_AV_REGION, &type, &av_region, sizeof(av_region), NULL);
-    create_readout_new(body, "Video Region", video_region_str(av_region), false);
+    create_readout_new(body, dash_tr("set.video_region"), video_region_str(av_region), false);
 
     /* Game region */
     ULONG game_region = 0;
     ExQueryNonVolatileSetting(XC_FACTORY_GAME_REGION, &type, &game_region, sizeof(game_region), NULL);
-    create_readout_new(body, "Game Region", game_region_str(game_region), false);
+    create_readout_new(body, dash_tr("set.game_region"), game_region_str(game_region), false);
 
     /* Serial */
     char serial[16] = {0};
     ExQueryNonVolatileSetting(XC_FACTORY_SERIAL_NUMBER, &type, serial, sizeof(serial), NULL);
     serial[sizeof(serial) - 1] = '\0';
-    create_readout_new(body, "Serial", serial, false);
+    create_readout_new(body, dash_tr("set.serial"), serial, false);
 
     /* MAC */
     UCHAR mac[6] = {0};
@@ -899,15 +915,15 @@ static void build_hardware(lv_obj_t *body)
     char mac_str[20];
     lv_snprintf(mac_str, sizeof(mac_str), "%02X:%02X:%02X:%02X:%02X:%02X",
                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    create_readout_new(body, "MAC Address", mac_str, false);
+    create_readout_new(body, dash_tr("set.mac"), mac_str, false);
 #else
-    create_readout_new(body, "Kernel", "N/A (desktop)", true);
-    create_readout_new(body, "Console Version", "N/A", false);
-    create_readout_new(body, "Video Encoder", "N/A", false);
-    create_readout_new(body, "Video Region", "N/A", false);
-    create_readout_new(body, "Game Region", "N/A", false);
-    create_readout_new(body, "Serial", "N/A", false);
-    create_readout_new(body, "MAC Address", "N/A", false);
+    create_readout_new(body, dash_tr("set.kernel"), "N/A (desktop)", true);
+    create_readout_new(body, dash_tr("set.console"), "N/A", false);
+    create_readout_new(body, dash_tr("set.encoder"), "N/A", false);
+    create_readout_new(body, dash_tr("set.video_region"), "N/A", false);
+    create_readout_new(body, dash_tr("set.game_region"), "N/A", false);
+    create_readout_new(body, dash_tr("set.serial"), "N/A", false);
+    create_readout_new(body, dash_tr("set.mac"), "N/A", false);
 #endif
 }
 
@@ -916,16 +932,16 @@ static void build_hardware(lv_obj_t *body)
  * ══════════════════════════════════════════════════════════════════ */
 static void build_about(lv_obj_t *body)
 {
-    section_header(body, "About SodiumX", "A minimal, GPU-accelerated dashboard.");
+    section_header(body, dash_tr("menu.about"), dash_tr("set.about_desc"));
 
-    create_readout_new(body, "Version", SODIUMX_VERSION, true);
+    create_readout_new(body, dash_tr("set.version"), SODIUMX_VERSION, true);
 #ifdef NXDK
-    create_readout_new(body, "Renderer", "nv2a GPU (XGU)", false);
+    create_readout_new(body, dash_tr("set.renderer"), "nv2a GPU (XGU)", false);
 #else
-    create_readout_new(body, "Renderer", "SDL2 Software", false);
+    create_readout_new(body, dash_tr("set.renderer"), "SDL2 Software", false);
 #endif
-    create_readout_new(body, "UI Framework", "LVGL v8", false);
-    create_readout_new(body, "License", "MIT", false);
+    create_readout_new(body, dash_tr("set.ui"), "LVGL v8", false);
+    create_readout_new(body, dash_tr("set.license"), "MIT", false);
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -954,23 +970,23 @@ static void settings_on_close(void)
 }
 
 static const dash_panel_section_t settings_sections[] = {
-    { "Display",   LV_SYMBOL_IMAGE,      build_display,  toggles_on_key, false, toggles_snapshot },
-    { "Network",   LV_SYMBOL_WIFI,       build_network,  toggles_on_key, false, toggles_snapshot },
-    { "Audio",     LV_SYMBOL_VOLUME_MAX, build_audio,    toggles_on_key, false, toggles_snapshot },
-    { "System",    LV_SYMBOL_SETTINGS,   build_system,   toggles_on_key, false, toggles_snapshot },
-    { "Backup",    LV_SYMBOL_UPLOAD,     build_backup,   toggles_on_key, false, toggles_snapshot },
+    { "set.display",   LV_SYMBOL_IMAGE,      build_display,  toggles_on_key, false, toggles_snapshot },
+    { "set.network",   LV_SYMBOL_WIFI,       build_network,  toggles_on_key, false, toggles_snapshot },
+    { "set.audio",     LV_SYMBOL_VOLUME_MAX, build_audio,    toggles_on_key, false, toggles_snapshot },
+    { "set.system",    LV_SYMBOL_SETTINGS,   build_system,   toggles_on_key, false, toggles_snapshot },
+    { "set.nav_backup", LV_SYMBOL_UPLOAD,     build_backup,   toggles_on_key, false, toggles_snapshot },
 #define LV_SYMBOL_MICROCHIP "\xEF\x8B\x9B" /* U+F2DB */
-    { "Hardware",  LV_SYMBOL_MICROCHIP,  build_hardware, NULL, true,  NULL },
-    { "About",     LV_SYMBOL_EYE_OPEN,   build_about,    NULL, true,  NULL },
+    { "set.hardware",  LV_SYMBOL_MICROCHIP,  build_hardware, NULL, true,  NULL },
+    { "set.about",     LV_SYMBOL_EYE_OPEN,   build_about,    NULL, true,  NULL },
 };
 
 void dash_settings_new_open(void)
 {
     static dash_panel_config_t cfg = {
-        .nav_title = "SETTINGS",
+        .nav_title = "set.title",
         .nav_subtitle = NULL,
         .sections = settings_sections,
-        .section_count = 7,
+        .section_count = DASH_ARRAY_SIZE(settings_sections),
         .on_close = settings_on_close,
     };
     if (dash_panel_is_open()) return;

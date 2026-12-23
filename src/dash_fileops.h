@@ -22,6 +22,7 @@ bool dash_fs_is_drive_root(const char *path);
 const char *dash_fs_basename(const char *path);
 bool dash_fs_exists(const char *path);
 bool dash_fs_is_dir(const char *path);
+bool dash_fs_matches_size(const char *path, unsigned long long size);
 bool dash_fs_valid_name(const char *name);
 int dash_fs_protect_level(const char *path);
 bool dash_fs_disjoint(const char *src, const char *dst);

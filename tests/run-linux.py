@@ -34,6 +34,8 @@ if __name__ == "__main__":
           wrap=["CopyFileA", "MoveFileA", "FindNextFileA"])
     check("images", ["src/libs/sxml/sxml.c", "src/dash_launcher.c", "src/dash_fileops.c", "src/platform/linux/glue.c"],
           libraries=["-l:libSDL2-2.0.so.0"])
+    check("network", ["src/dash_fileops.c", "src/platform/linux/glue.c"], wrap=["send", "recv"],
+          libraries=["-l:libSDL2-2.0.so.0"])
     check("library", ["src/libs/sqlite3/sqlite3.c"], libraries=["-ldl", "-lpthread", "-lm"])
     check("update", ["src/dash_fileops.c", "src/platform/linux/glue.c", "src/libs/sqlite3/sqlite3.c",
                      "src/libs/bearssl/src/hash/sha2small.c", "src/libs/bearssl/src/codec/enc32be.c",
