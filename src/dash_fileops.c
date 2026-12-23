@@ -513,6 +513,12 @@ static bool read_stamp(const char *path, file_stamp_t *stamp)
     return true;
 }
 
+bool dash_fs_matches_size(const char *path, unsigned long long size)
+{
+    file_stamp_t stamp;
+    return read_stamp(path, &stamp) && !stamp.directory && stamp.size == size;
+}
+
 static bool unchanged(const char *path, const file_stamp_t *original)
 {
     file_stamp_t now;

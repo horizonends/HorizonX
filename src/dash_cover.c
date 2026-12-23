@@ -37,9 +37,15 @@ static SDL_mutex *cover_mutex;
 static SDL_Thread *cover_thread;
 static SDL_atomic_t cover_running;
 static SDL_atomic_t downloads_enabled;
-static char failed_ids[64][16];
-static int failed_count;
-static int network_failed;
+/* Only the worker accesses the retry table. A transient failure must not
+ * disable unrelated covers or suppress a title for the whole session. */
+#define COVER_RETRY_MS 30000u
+static struct {
+    char title_id[9];
+    Uint32 when;
+} failures[64];
+static unsigned next_failure;
+static SDL_atomic_t reset_failures;
 
 static const char *data_root(void)
 {
@@ -133,24 +139,21 @@ static void upper_id(char *dst, const char *src)
     dst[i] = '\0';
 }
 
-static bool already_failed(const char *title_id)
+static bool retry_later(const char *title_id)
 {
-    int i;
-    for (i = 0; i < failed_count; i++)
-    {
-        if (strcmp(failed_ids[i], title_id) == 0)
+    Uint32 now = SDL_GetTicks();
+    for (unsigned i = 0; i < DASH_ARRAY_SIZE(failures); ++i)
+        if (!strcmp(failures[i].title_id, title_id) &&
+            now - failures[i].when < COVER_RETRY_MS)
             return true;
-    }
     return false;
 }
 
 static void mark_failed(const char *title_id)
 {
-    if (failed_count >= 64 || already_failed(title_id))
-        return;
-    strncpy(failed_ids[failed_count], title_id, 15);
-    failed_ids[failed_count][15] = '\0';
-    failed_count++;
+    memcpy(failures[next_failure].title_id, title_id, 9);
+    failures[next_failure].when = SDL_GetTicks();
+    next_failure = (next_failure + 1) % DASH_ARRAY_SIZE(failures);
 }
 
 static bool network_ready(void)
@@ -175,54 +178,40 @@ static int cover_pref_cb(void *param, int argc, char **argv, char **azColName)
 
 static bool parse_cover_id(const char *json, char *cover_id, size_t cover_len)
 {
-    const char *p = json;
-    char first[16] = {0};
+    /* Use the same SQLite JSON support as the updater. Match the flag
+     * and ID in one object even if Official appears before CoverID. */
+    static const char query[] =
+        "SELECT json_extract(value,'$.CoverID'),json_extract(value,'$.Official')"
+        " FROM json_tree(?1) WHERE type='object'";
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    int rc = SQLITE_ERROR;
+    bool official = false;
+    if (!json || !cover_id || !cover_len) return false;
+    cover_id[0] = '\0';
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK ||
+        sqlite3_prepare_v2(db, query, -1, &stmt, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(stmt, 1, json, -1, SQLITE_STATIC) != SQLITE_OK)
+        goto done;
 
-    if (json == NULL)
-        return false;
-    while ((p = strstr(p, "\"CoverID\"")) != NULL)
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
     {
-        const char *colon = strchr(p, ':');
-        const char *start;
-        const char *end;
-        const char *next;
-        char id[16];
-        size_t n = 0;
-
-        if (colon == NULL)
-            break;
-        start = strchr(colon, '"');
-        if (start == NULL)
-            break;
-        start++;
-        end = strchr(start, '"');
-        if (end == NULL)
-            break;
-        while (start < end && n + 1 < sizeof(id) && isdigit((unsigned char)*start))
-            id[n++] = *start++;
-        id[n] = '\0';
-        next = strstr(end, "\"CoverID\"");
-        if (id[0] && first[0] == '\0')
-            strncpy(first, id, sizeof(first) - 1);
-        if (id[0])
+        const char *id = (const char *)sqlite3_column_text(stmt, 0);
+        const char *flag = (const char *)sqlite3_column_text(stmt, 1);
+        size_t n = sqlite3_column_bytes(stmt, 0);
+        if (!id || !n || n >= cover_len || strspn(id, "0123456789") != n)
+            continue;
+        bool preferred = flag && sqlite3_column_bytes(stmt, 1) == 1 && flag[0] == '1';
+        if (!cover_id[0] || (preferred && !official))
         {
-            const char *official = strstr(end, "\"Official\"");
-            if (official && (next == NULL || official < next) && strstr(official, "\"1\""))
-            {
-                strncpy(cover_id, id, cover_len - 1);
-                cover_id[cover_len - 1] = '\0';
-                return true;
-            }
+            memcpy(cover_id, id, n + 1);
+            official = preferred;
         }
-        p = end;
     }
-    if (first[0])
-    {
-        strncpy(cover_id, first, cover_len - 1);
-        cover_id[cover_len - 1] = '\0';
-        return true;
-    }
-    return false;
+done:
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return rc == SQLITE_DONE && cover_id[0];
 }
 
 static bool copy_file(const char *src, const char *dst)
@@ -271,7 +260,6 @@ static bool download_cover(const cover_job_t *job, char *saved, size_t saved_len
     if (!dash_https_get_mem(url, COVER_INFO_MAX, &info, err, sizeof(err)))
     {
         dash_https_response_free(&info);
-        network_failed = 1;
         return false;
     }
     if (info.status != 200)
@@ -286,6 +274,7 @@ static bool download_cover(const cover_job_t *job, char *saved, size_t saved_len
     }
     dash_https_response_free(&info);
 
+    if (!SDL_AtomicGet(&downloads_enabled) || !network_ready()) return false;
     cache_path_for(job->title_id, cache, sizeof(cache));
     lv_snprintf(url, sizeof(url),
                 "https://assets.xboxunity.net/web/Covers/%s/%s/Thumb.jpg",
@@ -334,14 +323,17 @@ static int cover_worker(void *param)
             SDL_Delay(50);
             continue;
         }
-        if (!SDL_AtomicGet(&downloads_enabled) || network_failed || !network_ready() || already_failed(job.title_id))
-            continue;
+        if (SDL_AtomicSet(&reset_failures, 0)) memset(failures, 0, sizeof(failures));
+        if (!SDL_AtomicGet(&downloads_enabled) || !network_ready()) continue;
         /* Another page may already have downloaded the same cover. */
-        if (!dash_cover_find_cached(job.launch_path, job.title_id, saved, sizeof(saved)) &&
-            !download_cover(&job, saved, sizeof(saved)))
+        if (!dash_cover_find_cached(job.launch_path, job.title_id, saved, sizeof(saved)))
         {
-            mark_failed(job.title_id);
-            continue;
+            if (retry_later(job.title_id)) continue;
+            if (!download_cover(&job, saved, sizeof(saved)))
+            {
+                mark_failed(job.title_id);
+                continue;
+            }
         }
         if (SDL_AtomicGet(&cover_running) && SDL_AtomicGet(&downloads_enabled))
             dash_scroller_apply_thumbnail(job.request, saved);
@@ -373,11 +365,13 @@ void dash_cover_shutdown(void)
     if (cover_mutex) SDL_DestroyMutex(cover_mutex);
     cover_mutex = NULL;
     cover_head = cover_tail = cover_count = 0;
-    network_failed = failed_count = 0;
+    memset(failures, 0, sizeof(failures));
+    next_failure = 0;
 }
 
 void dash_cover_save(void)
 {
+    if (!cover_enabled) SDL_AtomicSet(&reset_failures, 1);
     SDL_AtomicSet(&downloads_enabled, cover_enabled);
     char cmd[SQL_MAX_COMMAND_LEN];
     lv_snprintf(cmd, sizeof(cmd),

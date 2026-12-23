@@ -24,7 +24,10 @@ int dash_smb_buf_size(void);
 const char *dash_smb_status(void);
 bool dash_smb_scan(void);
 bool dash_smb_is_cache_path(const char *path);
-bool dash_smb_prepare_launch(const char *path, char *err, size_t err_len);
+/* Called on the UI thread only after a complete local copy and preflight. */
+typedef void (*dash_smb_ready_t)(const char *path, int db_id);
+void dash_smb_launch(const char *path, int db_id, dash_smb_ready_t ready);
+void dash_smb_shutdown(void);
 
 #ifdef __cplusplus
 }
