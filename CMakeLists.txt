@@ -64,6 +64,7 @@ set(SOURCES
     src/dash_settings.c
     src/dash_eeprom.c
     src/dash_browser.c
+    src/dash_fileops.c
     src/dash_debug.c
     src/dash_launcher.c
     src/dash_anim.c

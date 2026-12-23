@@ -29,6 +29,7 @@ SRCS += \
     $(CURDIR)/src/dash_styles.c \
     $(CURDIR)/src/dash_synop.c \
     $(CURDIR)/src/dash_browser.c \
+    $(CURDIR)/src/dash_fileops.c \
     $(CURDIR)/src/dash_launcher.c \
     $(CURDIR)/src/dash_debug.c \
     $(CURDIR)/src/dash_anim.c \

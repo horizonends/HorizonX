@@ -13,6 +13,7 @@ extern "C" {
 typedef bool (*browser_item_selection_cb)(const char *selected_path);
 
 void dash_browser_open(char *path, browser_item_selection_cb cb);
+void dash_file_manager_open(void);
 
 #ifdef __cplusplus
 }

@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include "dash_linux.h"
 
 // Initialize the critical section
@@ -150,4 +151,96 @@ unsigned long GetFileAttributes(const char *path)
     }
     free(_path);
     return INVALID_FILE_ATTRIBUTES;
+}
+
+int CopyFileA(const char *existing, const char *new_path, int fail_if_exists)
+{
+    char *src = convert_path(existing);
+    char *dst = convert_path(new_path);
+    FILE *in;
+    FILE *out;
+    char buf[64 * 1024];
+    size_t n;
+    int ok = 0;
+
+    if (fail_if_exists)
+    {
+        struct stat st;
+        if (stat(dst, &st) == 0)
+        {
+            free(src);
+            free(dst);
+            return 0;
+        }
+    }
+
+    in = fopen(src, "rb");
+    if (in == NULL)
+    {
+        free(src);
+        free(dst);
+        return 0;
+    }
+    out = fopen(dst, "wb");
+    if (out == NULL)
+    {
+        fclose(in);
+        free(src);
+        free(dst);
+        return 0;
+    }
+
+    ok = 1;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
+    {
+        if (fwrite(buf, 1, n, out) != n)
+        {
+            ok = 0;
+            break;
+        }
+    }
+    if (ferror(in))
+        ok = 0;
+
+    fclose(in);
+    fclose(out);
+    free(src);
+    free(dst);
+    return ok;
+}
+
+int MoveFileA(const char *existing, const char *new_path)
+{
+    char *src = convert_path(existing);
+    char *dst = convert_path(new_path);
+    int rc = rename(src, dst);
+    free(src);
+    free(dst);
+    return rc == 0;
+}
+
+int DeleteFileA(const char *path)
+{
+    char *p = convert_path(path);
+    int rc = unlink(p);
+    free(p);
+    return rc == 0;
+}
+
+int CreateDirectoryA(const char *path, void *security)
+{
+    char *p = convert_path(path);
+    int rc;
+    (void)security;
+    rc = mkdir(p, 0755);
+    free(p);
+    return rc == 0;
+}
+
+int RemoveDirectoryA(const char *path)
+{
+    char *p = convert_path(path);
+    int rc = rmdir(p);
+    free(p);
+    return rc == 0;
 }
