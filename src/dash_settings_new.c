@@ -109,7 +109,8 @@ typedef struct {
     lv_obj_t *text_label;
     /* Callbacks */
     void (*on_change)(void);   /* called after toggle or action */
-    int keyboard_mode;         /* DASH_KB_MODE_FULL or _NUMERIC for text rows */
+    int keyboard_mode;
+    bool read_only;
     uint8_t *cycle_value;
     const char **cycle_labels;
     int cycle_count;
@@ -323,6 +324,7 @@ static void toggle_current(void)
 {
     if (toggle_row_selected < 0 || toggle_row_selected >= toggle_row_count) return;
     setting_row_t *t = &toggle_rows[toggle_row_selected];
+    if (t->read_only) return;
 
     if (t->type == ROW_TOGGLE) {
         *t->value = !*t->value;
@@ -348,18 +350,6 @@ static int net_static_gw_row;
 static int net_dns1_row;
 static int net_dns2_row;
 
-/* Check if a row is currently read-only (view-only, skip in navigation) */
-static bool net_row_is_readonly(int idx)
-{
-    if (dash_settings.dhcp_enabled &&
-        (idx == net_static_ip_row || idx == net_static_mask_row || idx == net_static_gw_row))
-        return true;
-    if (!dash_settings.custom_dns &&
-        (idx == net_dns1_row || idx == net_dns2_row))
-        return true;
-    return false;
-}
-
 static bool toggles_on_key(lv_key_t key)
 {
     /* Always update visuals on focus change */
@@ -371,7 +361,7 @@ static bool toggles_on_key(lv_key_t key)
         for (int i = 0; i < toggle_row_count; i++) {
             toggle_row_selected = (toggle_row_selected - 1 + toggle_row_count) % toggle_row_count;
             if (!lv_obj_has_flag(toggle_rows[toggle_row_selected].row, LV_OBJ_FLAG_HIDDEN)
-                && !net_row_is_readonly(toggle_row_selected))
+                && !toggle_rows[toggle_row_selected].read_only)
                 break;
         }
         update_toggle_visuals();
@@ -383,7 +373,7 @@ static bool toggles_on_key(lv_key_t key)
         for (int i = 0; i < toggle_row_count; i++) {
             toggle_row_selected = (toggle_row_selected + 1) % toggle_row_count;
             if (!lv_obj_has_flag(toggle_rows[toggle_row_selected].row, LV_OBJ_FLAG_HIDDEN)
-                && !net_row_is_readonly(toggle_row_selected))
+                && !toggle_rows[toggle_row_selected].read_only)
                 break;
         }
         update_toggle_visuals();
@@ -400,6 +390,7 @@ static bool toggles_on_key(lv_key_t key)
 
 static void reset_toggle_rows(void)
 {
+    memset(toggle_rows, 0, sizeof(toggle_rows));
     toggle_row_count = 0;
     toggle_row_selected = 0;
 }
@@ -407,25 +398,25 @@ static void reset_toggle_rows(void)
 /* ── Snapshot: describes toggle/text rows for remote status ── */
 static int toggles_snapshot(char *buf, int size)
 {
-    if (toggle_row_count == 0) return 0;
+    if (toggle_row_count == 0 || !buf || size <= 0) return 0;
 
     bool right_active = dash_panel_is_open() && !dash_panel_is_nav_focused();
-    int pos = 0;
-    pos += snprintf(buf + pos, size - pos, "content=\n");
+    int pos = dash_snapshot_printf(buf, size, "content=\n");
     for (int i = 0; i < toggle_row_count && pos < size - 1; i++) {
         setting_row_t *t = &toggle_rows[i];
-        bool focused = right_active && (i == toggle_row_selected);
-
+        const char *focus = right_active && i == toggle_row_selected ? " [FOCUSED]" : "";
+        int n;
         if (t->type == ROW_TOGGLE) {
-            pos += snprintf(buf + pos, size - pos, "  \"%s\" = %s",
-                            t->label, *t->value ? "on" : "off");
+            n = dash_snapshot_printf(buf + pos, size - pos, "  \"%s\" = %s%s\n",
+                                     t->label, *t->value ? "on" : "off", focus);
         } else if (t->type == ROW_TEXT) {
-            pos += snprintf(buf + pos, size - pos, "  \"%s\" = \"%s\"",
-                            t->label, t->text_buf ? t->text_buf : "");
+            n = dash_snapshot_printf(buf + pos, size - pos, "  \"%s\" = \"%s\"%s\n",
+                                     t->label, t->text_buf ? t->text_buf : "", focus);
+        } else {
+            /* Actions, including password setup, never include an input value. */
+            n = dash_snapshot_printf(buf + pos, size - pos, "  \"%s\"%s\n", t->label, focus);
         }
-        if (focused)
-            pos += snprintf(buf + pos, size - pos, " [FOCUSED]");
-        pos += snprintf(buf + pos, size - pos, "\n");
+        pos += n;
     }
     return pos;
 }
@@ -478,6 +469,7 @@ static void net_set_row_readonly(int idx, const char *value)
     setting_row_t *t = &toggle_rows[idx];
     if (!t->track_img || !t->text_label) return;
 
+    t->read_only = true;
     /* Hide the input container, re-parent label to the row for readout look */
     lv_obj_add_flag(t->track_img, LV_OBJ_FLAG_HIDDEN);
     lv_obj_set_parent(t->text_label, t->row);
@@ -492,6 +484,7 @@ static void net_set_row_editable(int idx)
     setting_row_t *t = &toggle_rows[idx];
     if (!t->track_img || !t->text_label) return;
 
+    t->read_only = false;
     /* Show the input container, re-parent label back inside it */
     lv_obj_clear_flag(t->track_img, LV_OBJ_FLAG_HIDDEN);
     lv_obj_set_parent(t->text_label, t->track_img);
@@ -542,7 +535,6 @@ static struct {
     char dns1[16];
     char dns2[16];
 } net_snapshot;
-static bool net_applied = false;
 
 static void net_save_snapshot(void)
 {
@@ -553,12 +545,10 @@ static void net_save_snapshot(void)
     net_snapshot.custom_dns = dash_settings.custom_dns;
     memcpy(net_snapshot.dns1, dash_settings.dns1, 16);
     memcpy(net_snapshot.dns2, dash_settings.dns2, 16);
-    net_applied = false;
 }
 
 static void net_restore_snapshot(void)
 {
-    if (net_applied) return;
     dash_settings.dhcp_enabled = net_snapshot.dhcp_enabled;
     memcpy(dash_settings.static_ip, net_snapshot.static_ip, 16);
     memcpy(dash_settings.static_mask, net_snapshot.static_mask, 16);
@@ -619,8 +609,8 @@ static void on_dns_toggle(void)
 
 static void on_apply_network(void)
 {
-    net_applied = true;
     dash_network_apply();
+    net_save_snapshot();
     dash_settings_apply(false);
 }
 
@@ -628,7 +618,6 @@ static void build_network(lv_obj_t *body)
 {
     section_header(body, "Network", "IP configuration and FTP server.");
     reset_toggle_rows();
-    net_save_snapshot();
 
     /* FTP Server toggle — runtime start/stop */
     create_toggle_row_cb(body, "FTP Server",
@@ -704,9 +693,12 @@ static void build_audio(lv_obj_t *body)
         &dash_settings.ui_sounds, true);
 }
 
-static void on_show_hidden_changed(void)
+static bool show_hidden_choice;
+
+static void apply_hidden_choice(void)
 {
-    dash_hidden_set_show_hidden(dash_hidden_show_hidden());
+    if (show_hidden_choice == dash_hidden_show_hidden()) return;
+    dash_hidden_set_show_hidden(show_hidden_choice);
     int cnt = dash_scroller_get_page_count();
     for (int i = 0; i < cnt; i++)
     {
@@ -738,9 +730,9 @@ static void build_system(lv_obj_t *body)
         &dash_settings.auto_launch_dvd, false);
     create_toggle_row(body, "Fahrenheit display", NULL,
         &dash_settings.use_fahrenheit, false);
-    create_toggle_row_cb(body, "Show Hidden Games",
+    create_toggle_row(body, "Show Hidden Games",
         "Include games hidden from the library.",
-        dash_hidden_show_hidden_ptr(), on_show_hidden_changed, false);
+        &show_hidden_choice, false);
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -855,6 +847,7 @@ static void settings_on_close(void)
     net_restore_snapshot();
     dash_settings_apply(false);
     dash_statusbar_refresh();
+    apply_hidden_choice();
     dash_scroller_apply_view();
 }
 
@@ -878,5 +871,9 @@ void dash_settings_new_open(void)
         .section_count = 7,
         .on_close = settings_on_close,
     };
+    if (dash_panel_is_open()) return;
+    /* Capture once per session. Switching sections recreates their widgets. */
+    net_save_snapshot();
+    show_hidden_choice = dash_hidden_show_hidden();
     dash_panel_open(&cfg);
 }

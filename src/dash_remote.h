@@ -56,6 +56,8 @@ typedef int (*dash_snapshot_fn)(char *buf, int size);
 
 #define DASH_SNAPSHOT_MAX 8
 void dash_snapshot_register(dash_snapshot_fn fn);
+/* Return bytes actually stored, excluding the terminating NUL. */
+int dash_snapshot_printf(char *buf, int size, const char *format, ...);
 
 #ifdef __cplusplus
 }

@@ -13,8 +13,9 @@
 #include <winbase.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <assert.h>
-#include <stdatomic.h>
+#include <handleapi.h>
+#include <processthreadsapi.h>
+#include <synchapi.h>
 
 #include <nxdk/mount.h>
 
@@ -29,7 +30,6 @@ static int root_index;
 #define FILE_DBG(...)
 #else
 #include <timezoneapi.h>
-#include <handleapi.h>
 #define FILE_DBG(...)
 #endif
 
@@ -116,13 +116,13 @@ FRESULT ftps_f_stat(const char *path, FILINFO *nfo)
 	// Ref http://elm-chan.org/fsw/ff/doc/stat.html
 	char win_path[_MAX_LFN];
 	char *p = get_win_path(path, win_path);
-	DWORD attr = GetFileAttributesA(p);
-	HANDLE hfile = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	WIN32_FILE_ATTRIBUTE_DATA data;
 
 #ifdef FTP_CUSTOM_ROOT_PATH
 	if (is_root_path(path))
 	{
 		nfo->fattrib = AM_DIR;
+		nfo->fsize = 0;
 
 		// Create default year and time for root dirs
 		nfo->fdate = 20 << 9; //Year 2000
@@ -133,31 +133,15 @@ FRESULT ftps_f_stat(const char *path, FILINFO *nfo)
 	}
 #endif
 
-	if (attr == INVALID_FILE_ATTRIBUTES && hfile == INVALID_HANDLE_VALUE)
-	{
-		FILE_DBG("Could not find %s %08x %08x\n", path, attr, hfile);
+	// Read size and time in the same successful query. UINT32_MAX is a
+	// legal FATX length, so a length alone cannot signal a failed query.
+	if (!GetFileAttributesExA(p, GetFileExInfoStandard, &data))
 		return FR_NO_FILE;
-	}
-
-	// Apply the files attributes
-	nfo->fattrib = win_to_ftps_attr(attr);
-
-	// Get its filesize
-	nfo->fsize = GetFileSize(hfile, NULL);
-	if (nfo->fsize == INVALID_FILE_SIZE)
-	{
-		nfo->fsize = 0;
-	}
-
-	// Get its timestamp
-	FILETIME lastWriteTime;
-	if (!GetFileTime(hfile, NULL, NULL, &lastWriteTime))
-	{
-		nfo->fdate = 0;
-		nfo->ftime = 0;
-	}
-	win_to_ftps_time(lastWriteTime, &nfo->fdate, &nfo->ftime);
-	CloseHandle(hfile);
+	if (data.nFileSizeHigh != 0)
+		return FR_FILE_TOO_LARGE;
+	nfo->fattrib = win_to_ftps_attr(data.dwFileAttributes);
+	nfo->fsize = data.nFileSizeLow;
+	win_to_ftps_time(data.ftLastWriteTime, &nfo->fdate, &nfo->ftime);
 	return FR_OK;
 }
 
@@ -290,173 +274,179 @@ FRESULT ftps_f_unlink(const char *path)
 }
 
 typedef struct async_writer_mbox_item {
-	fil_handle_t *fp;
+	FIL *fp;
 	void *write_buffer;
-	int write_len;
 } async_writer_mbox_item_t;
-static HANDLE async_writer;
 static HANDLE async_writer_semaphore;
-#define ASYNC_WRITE_MBOX_SIZE 128
-static async_writer_mbox_item_t async_writer_mbox[ASYNC_WRITE_MBOX_SIZE];
-static atomic_size_t async_writer_mbox_head;
-static atomic_size_t async_writer_mbox_tail;
-static int async_writer_init = 1;
+// Each client can have at most one queued write.
+static async_writer_mbox_item_t async_writer_mbox[FTP_NBR_CLIENTS];
+static size_t async_writer_mbox_tail;
+static SRWLOCK async_writer_lock = SRWLOCK_INIT;
+
+static BOOL write_block(FIL *fp, const void *buffer, DWORD size)
+{
+	DWORD written;
+	return WriteFile(fp->h, buffer, size, &written, NULL) && written == size;
+}
 
 static DWORD WINAPI async_writer_thread(LPVOID lpThreadParameter)
 {
+	size_t head = 0;
 	while (1)
 	{
 		WaitForSingleObject(async_writer_semaphore, INFINITE);
-		async_writer_mbox_item_t *item = &async_writer_mbox[async_writer_mbox_head];
-		async_writer_mbox_head = (async_writer_mbox_head + 1) % ASYNC_WRITE_MBOX_SIZE;
-
-		HANDLE hfile = item->fp->h;
-		DWORD bw;
-		if (WriteFile(hfile, item->write_buffer, item->write_len, &bw, NULL)) {
-			item->fp->write_total += bw;
-		}
-		SetEvent(item->fp->write_complete);
+		async_writer_mbox_item_t item = async_writer_mbox[head];
+		head = (head + 1) % FTP_NBR_CLIENTS;
+		item.fp->write_failed = !write_block(item.fp, item.write_buffer, FILE_CACHE_SIZE);
+		SetEvent(item.fp->write_complete);
 	}
 	return 0;
 }
 
+static BOOL start_writer(void)
+{
+	AcquireSRWLockExclusive(&async_writer_lock);
+	if (!async_writer_semaphore)
+	{
+		async_writer_semaphore = CreateSemaphore(NULL, 0, FTP_NBR_CLIENTS, NULL);
+		if (async_writer_semaphore)
+		{
+			HANDLE thread = CreateThread(NULL, 0, async_writer_thread, NULL, 0, NULL);
+			if (thread)
+				CloseHandle(thread);
+			else
+			{
+				CloseHandle(async_writer_semaphore);
+				async_writer_semaphore = NULL;
+			}
+		}
+	}
+	BOOL started = async_writer_semaphore != NULL;
+	ReleaseSRWLockExclusive(&async_writer_lock);
+	return started;
+}
+
+static BOOL wait_for_write(FIL *fp)
+{
+	if (fp->write_pending)
+	{
+		if (WaitForSingleObject(fp->write_complete, INFINITE) != WAIT_OBJECT_0)
+			return FALSE;
+		fp->write_pending = FALSE;
+	}
+	return !fp->write_failed;
+}
+
 FRESULT ftps_f_open(FIL *fp, const char *path, uint8_t mode)
 {
-	// FIXME: Have a way to close the async writer thread
-	if (async_writer_init) {
-		async_writer_init = 0;
-		memset(async_writer_mbox, 0, sizeof(async_writer_mbox));
-		async_writer_mbox_head = 0;
-		async_writer_mbox_tail = 0;
-		async_writer_semaphore = CreateSemaphore(0, 0, ASYNC_WRITE_MBOX_SIZE, NULL);
-		async_writer = CreateThread(0, 0, async_writer_thread, NULL, 0, NULL);
-	}
-
-	DWORD access = 0, disposition = 0;
-	access |= (mode & FA_READ) ? GENERIC_READ : 0;
-	access |= (mode & FA_WRITE) ? GENERIC_WRITE : 0;
-	disposition = (mode & FA_CREATE_ALWAYS) ? CREATE_ALWAYS : OPEN_EXISTING;
-
+	DWORD access = (mode & FA_READ) ? GENERIC_READ : 0;
+	DWORD disposition = (mode & FA_CREATE_ALWAYS) ? CREATE_ALWAYS : OPEN_EXISTING;
+	DWORD flags = FILE_ATTRIBUTE_NORMAL;
 	memset(fp, 0, sizeof(FIL));
+
+	if (mode & FA_WRITE)
+	{
+		if (!start_writer())
+			return FR_NOT_READY;
+		fp->write_complete = CreateEvent(NULL, FALSE, FALSE, NULL);
+		if (!fp->write_complete)
+			return FR_NOT_READY;
+		// Allow a byte-exact final write. Sector padding can take a legal
+		// FATX file past UINT32_MAX before it can be truncated.
+		access |= GENERIC_WRITE | DELETE;
+	}
+	else
+	{
+		flags |= FILE_FLAG_NO_BUFFERING;
+	}
 
 	get_win_path(path, fp->path);
 	FILE_DBG("Opening %s\n", fp->path);
-	HANDLE hfile = CreateFileA(fp->path, access, FILE_SHARE_READ, NULL, disposition, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING, NULL);
-	if (hfile == INVALID_HANDLE_VALUE)
+	fp->h = CreateFileA(fp->path, access, FILE_SHARE_READ, NULL, disposition, flags, NULL);
+	if (fp->h == INVALID_HANDLE_VALUE)
 	{
+		if (fp->write_complete)
+			CloseHandle(fp->write_complete);
 		return FR_NO_FILE;
-	}
-	fp->h = hfile;
-	if (mode & FA_WRITE)
-	{
-		fp->opened_for_write = 1;
-		fp->write_complete = CreateEvent(NULL, FALSE, TRUE, NULL);
 	}
 	return FR_OK;
 }
 
 size_t ftps_f_size(FIL *fp)
 {
-	HANDLE hfile = fp->h;
-	uint32_t sz = GetFileSize(hfile, NULL);
-	if (sz == INVALID_FILE_SIZE)
-	{
-		sz = 0;
-	}
-	return sz;
+	LARGE_INTEGER size;
+	return GetFileSizeEx(fp->h, &size) ? size.LowPart : 0;
 }
 
 FRESULT ftps_f_close(FIL *fp)
 {
-	HANDLE hfile = fp->h;
 	FRESULT res = FR_OK;
-	DWORD bw;
-
-	// Did we have the file opened as write?
-	if (fp->opened_for_write)
+	if (fp->write_complete)
 	{
-		// Wait for the last write to complete
-		WaitForSingleObject(fp->write_complete, INFINITE);
+		if (!wait_for_write(fp))
+			res = FR_DISK_ERR;
 
-		// If we have pending data in cache, write it out.
-		if (fp->bytes_cached > 0)
+		if (fp->upload_bytes > UINT32_MAX)
 		{
-			// Have to write out a full sector even if the remaining bytes is less to maintain
-			// zero buffering. The size if fixed below.
-			int write_len = (fp->bytes_cached + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-			res = WriteFile(hfile, (LPVOID)fp->cache_buf[fp->cache_index], write_len, &bw, NULL) ? FR_OK : FR_INVALID_PARAMETER;
-			fp->write_total += fp->bytes_cached;
+			// Discard this specific partial upload, even if the path is reused.
+			FILE_DISPOSITION_INFO disposition = { TRUE };
+			if (!SetFileInformationByHandle(fp->h, FileDispositionInfo, &disposition, sizeof(disposition)))
+				res = FR_DISK_ERR;
 		}
-
-		// Fix the final output size.
-#ifdef NXDK
-		NTSTATUS status;
-		IO_STATUS_BLOCK iostatusBlock;
-		FILE_END_OF_FILE_INFORMATION endOfFile;
-		FILE_ALLOCATION_INFORMATION allocation;
-
-		endOfFile.EndOfFile.QuadPart = (ULONGLONG)fp->write_total;
-		allocation.AllocationSize.QuadPart = (ULONGLONG)fp->write_total;
-		status = NtSetInformationFile(hfile, &iostatusBlock, &endOfFile, sizeof(endOfFile), FileEndOfFileInformation);
-		if (!NT_SUCCESS(status))
-			FILE_DBG("Error setting File End information");
-
-		status = NtSetInformationFile(hfile, &iostatusBlock, &allocation, sizeof(allocation), FileAllocationInformation);
-		if (!NT_SUCCESS(status))
-			FILE_DBG("Error setting File Allocation information");
-#else
-		FILE_END_OF_FILE_INFO endOfFile;
-		endOfFile.EndOfFile.QuadPart = fp->write_total;
-		SetFileInformationByHandle(hfile, FileEndOfFileInfo, &endOfFile, sizeof(endOfFile));
-#endif
+		else if (res == FR_OK && fp->bytes_cached &&
+		         !write_block(fp, fp->cache_buf[fp->cache_index], fp->bytes_cached))
+		{
+			res = FR_DISK_ERR;
+		}
+		CloseHandle(fp->write_complete);
 	}
-
-	CloseHandle(hfile);
-	CloseHandle(fp->write_complete);
+	if (!CloseHandle(fp->h))
+		res = FR_DISK_ERR;
 	return res;
 }
 
-FRESULT ftps_f_write(FIL *fp, struct pbuf *p, uint32_t buflen, uint32_t *written)
+FRESULT ftps_f_write(FIL *fp, struct pbuf *p)
 {
-	HANDLE hfile = fp->h;
-	FRESULT res = FR_OK;
+	// Count the whole packet before copying it, including data still queued
+	// or cached. Only the receiving thread updates this 64-bit counter.
+	fp->upload_bytes += p->tot_len;
+	if (fp->upload_bytes > UINT32_MAX)
+		return FR_FILE_TOO_LARGE;
 
-	// Write the correct amount of bytes to fill up to FILE_CACHE_SIZE exactly.
-	int last_byte = fp->bytes_cached + buflen;
-	int len = (last_byte < FILE_CACHE_SIZE) ? buflen : (buflen - (last_byte - FILE_CACHE_SIZE));
-	fp->bytes_cached += pbuf_copy_partial(p, &fp->cache_buf[fp->cache_index][fp->bytes_cached], len, 0);
-
-	// If we have filled the file write cache, write it out.
-	assert(fp->bytes_cached <= FILE_CACHE_SIZE);
+	uint32_t space = FILE_CACHE_SIZE - fp->bytes_cached;
+	uint16_t len = p->tot_len < space ? p->tot_len : space;
+	if (pbuf_copy_partial(p, fp->cache_buf[fp->cache_index] + fp->bytes_cached, len, 0) != len)
+		return FR_INT_ERR;
+	fp->bytes_cached += len;
 	if (fp->bytes_cached == FILE_CACHE_SIZE)
 	{
-		// Wait for the last write to complete
-		WaitForSingleObject(fp->write_complete, INFINITE);
+		if (!wait_for_write(fp))
+			return FR_DISK_ERR;
 
-		// Prepare the write buffer
+		// Publish a complete entry before another client can signal the writer.
+		AcquireSRWLockExclusive(&async_writer_lock);
 		async_writer_mbox_item_t *item = &async_writer_mbox[async_writer_mbox_tail];
-		async_writer_mbox_tail = (async_writer_mbox_tail + 1) % ASYNC_WRITE_MBOX_SIZE;
 		item->fp = fp;
 		item->write_buffer = fp->cache_buf[fp->cache_index];
-		item->write_len = FILE_CACHE_SIZE;
-
-		// Post semaphore to wake up writer thread to handle it
-		ReleaseSemaphore(async_writer_semaphore, 1, NULL);
-
-		// Flip to the other cache buffer
-		fp->cache_index ^= 1;
-
-		// If we have remaining bytes, put them in the now free cache buffer.
-		int remaining = buflen - len;
-		assert(remaining >= 0);
-		if (remaining > 0)
+		BOOL queued = ReleaseSemaphore(async_writer_semaphore, 1, NULL);
+		if (queued)
+			async_writer_mbox_tail = (async_writer_mbox_tail + 1) % FTP_NBR_CLIENTS;
+		ReleaseSRWLockExclusive(&async_writer_lock);
+		if (!queued)
 		{
-			pbuf_copy_partial(p, &fp->cache_buf[fp->cache_index], remaining, len);
+			fp->write_failed = TRUE;
+			return FR_DISK_ERR;
 		}
+		fp->write_pending = TRUE;
+
+		fp->cache_index ^= 1;
+		fp->bytes_cached = 0;
+		uint16_t remaining = p->tot_len - len;
+		if (remaining && pbuf_copy_partial(p, fp->cache_buf[fp->cache_index], remaining, len) != remaining)
+			return FR_INT_ERR;
 		fp->bytes_cached = remaining;
 	}
-
-	return res;
+	return FR_OK;
 }
 
 FRESULT ftps_f_read(FIL *fp, void *buffer, uint32_t len, uint32_t *read, uint32_t position)

@@ -46,7 +46,6 @@ static int clip_is_dir = 0;
 static char clip_path[DASH_MAX_PATH];
 static char pending_path[DASH_MAX_PATH];
 static char name_buf[64];
-static int pending_overwrite = 0;
 
 static void browser_update_selection(dash_browser_info_t *dinfo);
 static void browser_close(dash_browser_info_t *dinfo);
@@ -164,6 +163,13 @@ static void fm_after_error(const char *msg)
     browser_set_status(msg);
 }
 
+/* Confirmation dialogs pop their own focus frame after the action returns. */
+static void fm_reload_after_confirm(void *browser)
+{
+    if (browser && active_browser == browser)
+        browser_reload();
+}
+
 static void fm_do_delete(void *param)
 {
     (void)param;
@@ -184,7 +190,7 @@ static void fm_do_delete(void *param)
         clip_mode = CLIP_NONE;
         clip_path[0] = '\0';
     }
-    browser_reload();
+    lv_async_call(fm_reload_after_confirm, active_browser);
 }
 
 static void fm_confirm_delete(void)
@@ -212,7 +218,7 @@ static void fm_confirm_delete(void)
     confirmbox_open(msg, fm_do_delete, NULL);
 }
 
-static void fm_finish_paste(void)
+static void fm_finish_paste(bool replace)
 {
     char dest[DASH_MAX_PATH];
     const char *base = dash_fs_basename(clip_path);
@@ -224,56 +230,46 @@ static void fm_finish_paste(void)
         fm_after_error("Destination path is too long.");
         return;
     }
-    if (strcmp(dest, clip_path) == 0)
-    {
-        fm_after_error("Already in this folder.");
-        return;
-    }
-
-    browser_set_status(clip_mode == CLIP_MOVE ? "Moving..." : "Copying...");
+    bool move = clip_mode == CLIP_MOVE;
+    browser_set_status(move ? "Moving..." : "Copying...");
     lv_refr_now(NULL);
 
-    if (pending_overwrite && dash_fs_exists(dest))
+    char recovery[DASH_MAX_PATH], msg[DASH_MAX_PATH + 80];
+    dash_transfer_result_t result = dash_fs_transfer(clip_path, dest, move, replace, recovery);
+    switch (result)
     {
-        if (dash_fs_protect_level(dest) == DASH_FS_BLOCK)
-        {
-            fm_after_error("Cannot replace the running HorizonX dashboard.");
-            return;
-        }
-        if (!dash_fs_delete(dest))
-        {
-            fm_after_error("Could not replace the existing item.");
-            return;
-        }
-    }
-
-    if (clip_mode == CLIP_MOVE)
-    {
-        if (!dash_fs_move(clip_path, dest))
-        {
-            fm_after_error("Move failed.");
-            return;
-        }
+    case DASH_TRANSFER_FAILED:
+        fm_after_error("Transfer failed. The original files were kept.");
+        return;
+    case DASH_TRANSFER_RECOVER:
+        lv_snprintf(msg, sizeof(msg), "Replace failed. Original saved at %s", recovery);
+        fm_after_error(msg);
+        return;
+    case DASH_TRANSFER_BACKUP:
+        lv_snprintf(msg, sizeof(msg), "Copied. Old destination remains at %s", recovery);
+        fm_after_error(msg);
+        return;
+    case DASH_TRANSFER_SOURCE_REMAINS:
         clip_mode = CLIP_NONE;
         clip_path[0] = '\0';
-    }
-    else
-    {
-        if (!dash_fs_copy(clip_path, dest))
+        fm_after_error("Copied. Some source files remain. Check both folders.");
+        return;
+    case DASH_TRANSFER_OK:
+        if (move)
         {
-            fm_after_error("Copy failed.");
-            return;
+            clip_mode = CLIP_NONE;
+            clip_path[0] = '\0';
         }
+        if (replace) lv_async_call(fm_reload_after_confirm, active_browser);
+        else browser_reload();
+        return;
     }
-    pending_overwrite = 0;
-    browser_reload();
 }
 
 static void fm_do_paste_overwrite(void *param)
 {
     (void)param;
-    pending_overwrite = 1;
-    fm_finish_paste();
+    fm_finish_paste(true);
 }
 
 static void fm_paste(void)
@@ -298,15 +294,23 @@ static void fm_paste(void)
         fm_after_error("Destination path is too long.");
         return;
     }
+    if (!dash_fs_disjoint(clip_path, dest))
+    {
+        fm_after_error("Choose a destination outside the source folder and its parents.");
+        return;
+    }
+    if (dash_fs_protect_level(dest) == DASH_FS_BLOCK)
+    {
+        fm_after_error("Cannot replace the running HorizonX dashboard.");
+        return;
+    }
     if (dash_fs_exists(dest))
     {
-        pending_overwrite = 0;
         lv_snprintf(msg, sizeof(msg), "Replace \"%s\"", dash_fs_basename(dest));
         confirmbox_open(msg, fm_do_paste_overwrite, NULL);
         return;
     }
-    pending_overwrite = 0;
-    fm_finish_paste();
+    fm_finish_paste(false);
 }
 
 static void fm_rename_done(void)
@@ -547,10 +551,10 @@ static void browser_open_internal(const char *path, browser_item_selection_cb cb
     dinfo->selected = 0;
     if (cnt > 0)
     {
-        if (selected < 0) selected = 0;
-        if (selected >= cnt) selected = cnt - 1;
-        dinfo->selected = selected;
         list_dir(path, dinfo->list, &cnt);
+        if (selected >= cnt) selected = cnt - 1;
+        if (selected < 0) selected = 0;
+        dinfo->selected = selected;
         dinfo->item_cnt = cnt;
     }
 
@@ -791,6 +795,7 @@ static int list_dir(const char *path, list_item_t *list, int *cnt)
     char searchPath[DASH_MAX_PATH];
     int i = 0;
 
+    int capacity = *cnt;
     *cnt = 0;
 
 #ifdef NXDK
@@ -807,6 +812,7 @@ static int list_dir(const char *path, list_item_t *list, int *cnt)
             }
             if (list != NULL)
             {
+                if (_cnt >= capacity) break;
                 list[_cnt].item = lv_strdup(root_drives[n]);
                 list[_cnt].is_dir = 1;
             }
@@ -838,6 +844,7 @@ static int list_dir(const char *path, list_item_t *list, int *cnt)
         {
             if (list != NULL)
             {
+                if (i >= capacity) break;
                 list[i].item = lv_strdup(findData.cFileName);
                 list[i].is_dir = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
             }
