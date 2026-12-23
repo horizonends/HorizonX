@@ -748,6 +748,7 @@ void dash_create()
     // Resolve accent color
     lv_color_t col = dash_accent_from_enum(
         (dash_settings.accent_index < ACCENT_MAX) ? dash_settings.accent_index : ACCENT_GREEN);
+    col = dash_theme_accent(col);
     dash_styles_init(col);
 
     lv_coord_t scr_w = lv_obj_get_width(lv_scr_act());
@@ -880,6 +881,7 @@ void dash_create()
 
     /* Create the scrollers for gameart */
     dash_scroller_init();
+    dash_theme_show_wallpaper();
 
     /* dash_scroller_init has threads. Use lvgl locks now */
     lvgl_getlock();
