@@ -4,6 +4,7 @@
 
 #include "sodiumx.h"
 #include "dash_smb.h"
+#include "dash_fileops.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,11 +44,39 @@
 #define SMB_MAX_PACKET 4356
 #define SMB_CACHE_NAME "smb"
 
-static char smb_server[SMB_BUF_SIZE];
-static char smb_share[SMB_BUF_SIZE];
-static char smb_user[SMB_BUF_SIZE];
-static char smb_password[SMB_BUF_SIZE];
+/* Scanner and copier share one SMB connection. Only the workers take this
+ * mutex, and each uses a snapshot of the last saved settings. */
+static SDL_mutex *smb_lock;
+static SDL_SpinLock settings_lock;
+typedef struct {
+    char server[SMB_BUF_SIZE], share[SMB_BUF_SIZE];
+    char user[SMB_BUF_SIZE], password[SMB_BUF_SIZE];
+} smb_config_t;
+static smb_config_t edited, saved, active;
 static char smb_status[96];
+static SDL_atomic_t copy_cancelled;
+static bool copying;
+
+static bool begin_operation(bool launch)
+{
+    if (!smb_lock || SDL_LockMutex(smb_lock) != 0) return false;
+    SDL_AtomicLock(&settings_lock);
+    active = saved;
+    SDL_AtomicUnlock(&settings_lock);
+    copying = launch;
+    return true;
+}
+
+static void end_operation(void)
+{
+    memset(&active, 0, sizeof(active));
+    SDL_UnlockMutex(smb_lock);
+}
+
+static bool cancelled(void)
+{
+    return copying && SDL_AtomicGet(&copy_cancelled);
+}
 
 typedef struct {
     int fd;
@@ -66,8 +95,10 @@ typedef struct {
 
 static void set_status(const char *text)
 {
+    SDL_AtomicLock(&settings_lock);
     strncpy(smb_status, text ? text : "", sizeof(smb_status) - 1);
     smb_status[sizeof(smb_status) - 1] = '\0';
+    SDL_AtomicUnlock(&settings_lock);
 }
 
 static const char *data_root(void)
@@ -127,28 +158,40 @@ void dash_smb_init(void)
     db_command_with_callback(
         "CREATE TABLE IF NOT EXISTS horizonx_prefs (key TEXT PRIMARY KEY, value TEXT)",
         NULL, NULL);
-    pref_load("smb_server", smb_server);
-    pref_load("smb_share", smb_share);
-    pref_load("smb_user", smb_user);
-    pref_load("smb_password", smb_password);
+    pref_load("smb_server", edited.server);
+    pref_load("smb_share", edited.share);
+    pref_load("smb_user", edited.user);
+    pref_load("smb_password", edited.password);
+    saved = edited;
+    if (!smb_lock) smb_lock = SDL_CreateMutex();
     set_status("");
 }
 
 bool dash_smb_save(void)
 {
-    bool changed = pref_save("smb_server", smb_server);
-    changed |= pref_save("smb_share", smb_share);
-    changed |= pref_save("smb_user", smb_user);
-    changed |= pref_save("smb_password", smb_password);
+    bool changed = pref_save("smb_server", edited.server);
+    changed |= pref_save("smb_share", edited.share);
+    changed |= pref_save("smb_user", edited.user);
+    changed |= pref_save("smb_password", edited.password);
+    SDL_AtomicLock(&settings_lock);
+    saved = edited;
+    SDL_AtomicUnlock(&settings_lock);
     return changed;
 }
 
-char *dash_smb_server_buf(void) { return smb_server; }
-char *dash_smb_share_buf(void) { return smb_share; }
-char *dash_smb_user_buf(void) { return smb_user; }
-char *dash_smb_password_buf(void) { return smb_password; }
+char *dash_smb_server_buf(void) { return edited.server; }
+char *dash_smb_share_buf(void) { return edited.share; }
+char *dash_smb_user_buf(void) { return edited.user; }
+char *dash_smb_password_buf(void) { return edited.password; }
 int dash_smb_buf_size(void) { return SMB_BUF_SIZE; }
-const char *dash_smb_status(void) { return smb_status; }
+const char *dash_smb_status(void)
+{
+    static char text[sizeof(smb_status)];
+    SDL_AtomicLock(&settings_lock);
+    memcpy(text, smb_status, sizeof(text));
+    SDL_AtomicUnlock(&settings_lock);
+    return text;
+}
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 static uint32_t rd32(const uint8_t *p)
@@ -617,8 +660,8 @@ static bool smb_session_plain(smb_conn_t *c)
     size_t off = 32;
     size_t bcc_at;
     size_t start;
-    const char *user = smb_user[0] ? smb_user : "GUEST";
-    const char *pass = smb_password;
+    const char *user = active.user[0] ? active.user : "GUEST";
+    const char *pass = active.password;
 
     smb_header(c, pkt, 0x73, 0xC853);
     pkt[off++] = 13;
@@ -658,7 +701,7 @@ static bool smb_session_ntlm(smb_conn_t *c)
     uint8_t challenge[8];
     uint8_t ntlm[24];
     size_t off, start, bcc_at;
-    const char *user = smb_user[0] ? smb_user : "GUEST";
+    const char *user = active.user[0] ? active.user : "GUEST";
     size_t user_len = strlen(user) * 2;
     size_t t3_len;
 
@@ -708,7 +751,7 @@ static bool smb_session_ntlm(smb_conn_t *c)
             return false;
     }
 
-    ntlm_response(smb_password, challenge, ntlm);
+    ntlm_response(active.password, challenge, ntlm);
     memset(type3, 0, sizeof(type3));
     memcpy(type3, "NTLMSSP", 8);
     wr32(type3 + 8, 3);
@@ -762,7 +805,7 @@ static bool smb_tree_connect(smb_conn_t *c)
     char path[160];
     size_t off = 32, start, bcc_at, plen;
 
-    lv_snprintf(path, sizeof(path), "\\\\%s\\%s", smb_server, smb_share);
+    lv_snprintf(path, sizeof(path), "\\\\%s\\%s", active.server, active.share);
     smb_header(c, pkt, 0x75, 0xC853);
     pkt[off++] = 4;
     pkt[off++] = 0xFF; pkt[off++] = 0;
@@ -787,7 +830,7 @@ static bool smb_open(smb_conn_t **out)
 {
     static smb_conn_t conn;
     memset(&conn, 0, sizeof(conn));
-    conn.fd = smb_connect_tcp(smb_server);
+    conn.fd = smb_connect_tcp(active.server);
     if (conn.fd < 0)
     {
         set_status("Could not reach the SMB server.");
@@ -824,25 +867,30 @@ static void smb_disconnect(smb_conn_t *c)
         c->fd = -1;
 }
 
-static int smb_list(smb_conn_t *c, const char *path, smb_dirent_t *out, int max_out)
+typedef struct {
+    uint16_t sid;
+    bool started, done;
+} smb_search_t;
+
+/* A short or failed enumeration must never look like an empty directory. */
+static int smb_list_page(smb_conn_t *c, const char *path, smb_dirent_t *out,
+                         int max_out, smb_search_t *search)
 {
     uint8_t pkt[512];
     uint8_t resp[SMB_MAX_PACKET];
     size_t resp_len = 0;
     char pattern[192];
     int count = 0;
-    uint16_t sid = 0;
-    int first = 1;
-    int loops = 0;
+    bool first = !search->started;
 
-    if (path && path[0])
+    if (cancelled() || strlen(path) + 4 > sizeof(pattern)) return -1;
+    if (path[0])
         lv_snprintf(pattern, sizeof(pattern), "\\%s\\*", path);
     else
         strcpy(pattern, "\\*");
 
-    while (count < max_out && loops++ < 16)
     {
-        size_t off, param_off, bcc_at, param_start, name_len;
+        size_t off, bcc_at, param_start, name_len;
         uint16_t param_count;
 
         smb_header(c, pkt, 0x32, 0xC853);
@@ -871,8 +919,8 @@ static int smb_list(smb_conn_t *c, const char *path, smb_dirent_t *out, int max_
         if (first)
         {
             wr16(pkt + off, 0x0016); off += 2;
-            wr16(pkt + off, 32); off += 2;
-            wr16(pkt + off, 0); off += 2;
+            wr16(pkt + off, max_out); off += 2;
+            wr16(pkt + off, 2); off += 2; /* close at end of search */
             wr16(pkt + off, 260); off += 2;
             wr32(pkt + off, 0); off += 4;
             name_len = put_unicode(pkt + off, pattern);
@@ -880,12 +928,12 @@ static int smb_list(smb_conn_t *c, const char *path, smb_dirent_t *out, int max_
         }
         else
         {
-            wr16(pkt + off, sid); off += 2;
-            wr16(pkt + off, 32); off += 2;
+            wr16(pkt + off, search->sid); off += 2;
+            wr16(pkt + off, max_out); off += 2;
             wr16(pkt + off, 260); off += 2;
             wr32(pkt + off, 0); off += 4;
-            wr16(pkt + off, 0); off += 2;
-            name_len = put_unicode(pkt + off, pattern);
+            wr16(pkt + off, 10); off += 2; /* continue from last, close at end */
+            name_len = put_unicode(pkt + off, "");
             off += name_len;
         }
         param_count = (uint16_t)(off - param_start);
@@ -895,59 +943,61 @@ static int smb_list(smb_conn_t *c, const char *path, smb_dirent_t *out, int max_
         wr16(pkt + bcc_at, (uint16_t)(off - (bcc_at + 2)));
 
         if (!smb_send_packet(c, pkt, off) || !smb_recv_packet(c, resp, &resp_len))
-            return count;
-        if (resp_len < 40)
-            return count;
-        if (rd32(resp + 5) != 0 && rd32(resp + 5) != 0x80000005u)
-            return count;
+            return -1;
+    }
+    if (rd32(resp + 5) == 0x80000006u || rd32(resp + 5) == 0xC000000Fu)
+    {
+        search->done = true; /* NO_MORE_FILES or NO_SUCH_FILE */
+        return 0;
+    }
+    if (rd32(resp + 5) != 0 || resp_len < 55 || resp[32] < 10)
+        return -1;
 
+    uint16_t pcount = rd16(resp + 39), poff = rd16(resp + 41);
+    uint16_t bytes = rd16(resp + 45), off = rd16(resp + 47);
+    if (!poff || pcount < (first ? 10 : 8) || poff + pcount > resp_len ||
+        bytes != rd16(resp + 35) || off + bytes > resp_len || (bytes && !off))
+        return -1;
+    if (first) search->sid = rd16(resp + poff);
+    unsigned entries = rd16(resp + poff + (first ? 2 : 0));
+    search->done = rd16(resp + poff + (first ? 4 : 2)) != 0;
+    search->started = true;
+    if (entries > (unsigned)max_out || (!entries && !search->done)) return -1;
+
+    const uint8_t *data = resp + off;
+    for (unsigned i = 0; i < entries; ++i)
+    {
+        if (bytes < 94) return -1;
+        uint32_t next = rd32(data), len = rd32(data + 60);
+        if (!len || (len & 1) || len > (unsigned)bytes - 94 || len / 2 >= sizeof(out->name) ||
+            (i + 1 < entries && (next < 94 + len || next > bytes)))
+            return -1;
+        unicode_to_ascii(out[count].name, sizeof(out[count].name), data + 94, len);
+        if (strcmp(out[count].name, ".") && strcmp(out[count].name, ".."))
         {
-            uint8_t wc = resp[32];
-            uint16_t data_count, data_off, pcount, poff, end_of_search = 1;
-            const uint8_t *data, *end;
-            if (wc < 10)
-                return count;
-            pcount = rd16(resp + 33 + 6);
-            poff = rd16(resp + 33 + 8);
-            data_count = rd16(resp + 33 + 12);
-            data_off = rd16(resp + 33 + 14);
-            if (first && poff + 10 <= resp_len)
-            {
-                sid = rd16(resp + poff);
-                end_of_search = rd16(resp + poff + 4);
-            }
-            else if (!first && poff + 8 <= resp_len)
-            {
-                end_of_search = rd16(resp + poff + 2);
-            }
-            (void)pcount;
-            if (data_off == 0 || data_off >= resp_len || data_count == 0)
-                break;
-            data = resp + data_off;
-            end = data + data_count;
-            if (end > resp + resp_len)
-                end = resp + resp_len;
-            while (data + 94 <= end && count < max_out)
-            {
-                uint32_t next = rd32(data);
-                uint32_t fname_len = rd32(data + 60);
-                if (fname_len > 0 && data + 94 + fname_len <= end)
-                {
-                    unicode_to_ascii(out[count].name, sizeof(out[count].name), data + 94, fname_len);
-                    out[count].is_dir = (rd32(data + 56) & 0x10) != 0;
-                    out[count].size = rd32(data + 40);
-                    if (strcmp(out[count].name, ".") != 0 && strcmp(out[count].name, "..") != 0 &&
-                        out[count].name[0] != '\0')
-                        count++;
-                }
-                if (next == 0)
-                    break;
-                data += next;
-            }
-            if (end_of_search || rd32(resp + 5) == 0x80000005u)
-                break;
+            out[count].is_dir = (rd32(data + 56) & 0x10) != 0;
+            if (!out[count].is_dir && rd32(data + 44) != 0) return -1;
+            out[count].size = rd32(data + 40);
+            ++count;
         }
-        first = 0;
+        if (i + 1 < entries)
+        {
+            data += next;
+            bytes -= next;
+        }
+    }
+    return count;
+}
+
+static int smb_list(smb_conn_t *c, const char *path, smb_dirent_t *out, int max_out)
+{
+    smb_search_t search = {0};
+    int count = 0;
+    while (!search.done && count < max_out)
+    {
+        int n = smb_list_page(c, path, out + count, LV_MIN(32, max_out - count), &search);
+        if (n < 0) return -1;
+        count += n;
     }
     return count;
 }
@@ -985,13 +1035,15 @@ static bool smb_read_file(smb_conn_t *c, const char *remote, const char *local, 
     wr16(pkt + bcc_at, (uint16_t)(off - start));
     if (!smb_send_packet(c, pkt, off) || !smb_recv_packet(c, resp, &resp_len) || rd32(resp + 5) != 0)
         return false;
+    if (resp_len < 39) return false;
     fid = rd16(resp + 32 + 1 + 4);
 
     fp = fopen(local, "wb");
     if (fp == NULL)
         return false;
 
-    while (offset < max_bytes)
+    bool ok = true;
+    while (offset < max_bytes && !cancelled())
     {
         uint16_t want = 4096;
         uint16_t got;
@@ -1010,32 +1062,26 @@ static bool smb_read_file(smb_conn_t *c, const char *remote, const char *local, 
         wr32(pkt + off, 0); off += 4;
         wr16(pkt + off, 0); off += 2;
         wr16(pkt + off, 0); off += 2; /* ByteCount */
-        if (!smb_send_packet(c, pkt, off) || !smb_recv_packet(c, resp, &resp_len))
+        if (!smb_send_packet(c, pkt, off) || !smb_recv_packet(c, resp, &resp_len) ||
+            rd32(resp + 5) != 0 || resp_len < 47)
         {
-            fclose(fp);
-            return false;
-        }
-        if (rd32(resp + 5) != 0)
+            /* Metadata reads are capped and may end on a block boundary. */
+            ok = !copying && resp_len >= 32 && rd32(resp + 5) == 0xC0000011u;
             break;
-        got = rd16(resp + 32 + 1 + 10);
-        data_off = rd16(resp + 32 + 1 + 12);
-        if (got == 0)
-            break;
-        if (data_off + got > resp_len)
-        {
-            fclose(fp);
-            return false;
         }
-        if (fwrite(resp + data_off, 1, got, fp) != got)
+        got = rd16(resp + 43);
+        data_off = rd16(resp + 45);
+        if (!got) break;
+        if (got > want || data_off + got > resp_len ||
+            fwrite(resp + data_off, 1, got, fp) != got)
         {
-            fclose(fp);
-            return false;
+            ok = false;
+            break;
         }
         offset += got;
-        if (got < want)
-            break;
+        if (got < want && !copying) break;
     }
-    fclose(fp);
+    if (fclose(fp) != 0 || cancelled()) ok = false;
 
     smb_header(c, pkt, 0x04, 0xC853);
     off = 32;
@@ -1043,9 +1089,8 @@ static bool smb_read_file(smb_conn_t *c, const char *remote, const char *local, 
     wr16(pkt + off, fid); off += 2;
     wr32(pkt + off, 0); off += 4;
     wr16(pkt + off, 0); off += 2;
-    smb_send_packet(c, pkt, off);
-    smb_recv_packet(c, resp, &resp_len);
-    return offset > 0;
+    return smb_send_packet(c, pkt, off) && smb_recv_packet(c, resp, &resp_len) &&
+           ok && (copying ? offset == max_bytes : offset > 0);
 }
 
 static bool name_is_iso(const char *name)
@@ -1131,16 +1176,16 @@ static void load_cached_xml(const char *xml_path, char *title, char *developer, 
     fclose(fp);
 }
 
-bool dash_smb_scan(void)
+static bool scan_share(void)
 {
     smb_conn_t *conn = NULL;
     smb_dirent_t ents[64];
     int n, i;
     char root[DASH_MAX_PATH];
-    char cmd[SQL_MAX_COMMAND_LEN];
+    char preview[DASH_MAX_PATH];
 
     db_command_with_callback("DELETE FROM xbox_titles WHERE page = \"Network\"", NULL, NULL);
-    if (smb_server[0] == '\0' || smb_share[0] == '\0')
+    if (active.server[0] == '\0' || active.share[0] == '\0')
     {
         set_status("Set an SMB server and share in Settings.");
         return false;
@@ -1152,7 +1197,15 @@ bool dash_smb_scan(void)
     ensure_dir(data_root());
     ensure_dir(root);
 
+    /* Never replace a complete executable with a capped metadata read. */
+    lv_snprintf(preview, sizeof(preview), "%s%csmb-preview.dat", data_root(), DASH_PATH_SEPARATOR);
     n = smb_list(conn, "", ents, 64);
+    if (n < 0)
+    {
+        smb_disconnect(conn);
+        set_status("Could not list folders on the SMB share.");
+        return false;
+    }
     for (i = 0; i < n; i++)
     {
         char folder[DASH_MAX_PATH];
@@ -1167,18 +1220,18 @@ bool dash_smb_scan(void)
         int fn, f;
         int found = 0;
 
-        if (!ents[i].is_dir)
+        if (!ents[i].is_dir || !dash_fs_valid_name(ents[i].name))
             continue;
         lv_snprintf(folder, sizeof(folder), "%s%c%s", root, DASH_PATH_SEPARATOR, ents[i].name);
         ensure_dir(folder);
         title[0] = title_id[0] = developer[0] = overview[0] = '\0';
-        strncpy(title, ents[i].name, sizeof(title) - 1);
+        lv_snprintf(title, sizeof(title), "%s", ents[i].name);
 
         lv_snprintf(remote, sizeof(remote), "\\%s\\default.xbe", ents[i].name);
         lv_snprintf(local, sizeof(local), "%s%cdefault.xbe", folder, DASH_PATH_SEPARATOR);
-        if (smb_read_file(conn, remote, local, 8 * 1024 * 1024))
+        if (smb_read_file(conn, remote, preview, 8 * 1024 * 1024))
         {
-            db_xbe_parse(local, ents[i].name, title, title_id);
+            db_xbe_parse(preview, ents[i].name, title, title_id);
             strncpy(launch, local, sizeof(launch) - 1);
             launch[sizeof(launch) - 1] = '\0';
             found = 1;
@@ -1188,7 +1241,7 @@ bool dash_smb_scan(void)
             fn = smb_list(conn, ents[i].name, files, 32);
             for (f = 0; f < fn; f++)
             {
-                if (!files[f].is_dir && name_is_iso(files[f].name))
+                if (!files[f].is_dir && dash_fs_valid_name(files[f].name) && name_is_iso(files[f].name))
                 {
                     lv_snprintf(launch, sizeof(launch), "%s%c%s", folder, DASH_PATH_SEPARATOR, files[f].name);
                     found = 2;
@@ -1216,12 +1269,20 @@ bool dash_smb_scan(void)
     }
 
     smb_disconnect(conn);
+    remove(preview);
     if (n == 0)
         set_status("The SMB share has no game folders.");
     else
         set_status("");
-    (void)cmd;
     return true;
+}
+
+bool dash_smb_scan(void)
+{
+    if (!begin_operation(false)) return false;
+    bool ok = scan_share();
+    end_operation();
+    return ok;
 }
 
 bool dash_smb_is_cache_path(const char *path)
@@ -1230,84 +1291,223 @@ bool dash_smb_is_cache_path(const char *path)
     if (path == NULL)
         return false;
     cache_root(root, sizeof(root));
-    return strncmp(path, root, strlen(root)) == 0;
+    size_t n = strlen(root);
+    return !SDL_strncasecmp(path, root, n) && (path[n] == '/' || path[n] == '\\');
 }
 
-static bool copy_remote_tree(smb_conn_t *conn, const char *remote_dir, const char *local_dir)
+/* Keep the index outside the share's file tree. Each record contains the
+ * local path and expected size. A final zero length commits the whole tree. */
+static bool cache_complete(FILE *index, const char *path)
 {
-    smb_dirent_t ents[64];
-    int n = smb_list(conn, remote_dir[0] == '\\' ? remote_dir + 1 : remote_dir, ents, 64);
-    int i;
-    ensure_dir(local_dir);
-    for (i = 0; i < n; i++)
+    char file[DASH_MAX_PATH];
+    bool found = false;
+    uint16_t len;
+    uint32_t size;
+    while (!cancelled() && fread(&len, sizeof(len), 1, index) == 1)
     {
-        char remote[192];
-        char local[DASH_MAX_PATH];
-        lv_snprintf(remote, sizeof(remote), "%s\\%s", remote_dir, ents[i].name);
-        lv_snprintf(local, sizeof(local), "%s%c%s", local_dir, DASH_PATH_SEPARATOR, ents[i].name);
-        if (ents[i].is_dir)
+        if (!len) return found;
+        if (len >= sizeof(file) || fread(file, 1, len, index) != len ||
+            fread(&size, sizeof(size), 1, index) != 1)
+            return false;
+        file[len] = '\0';
+        if (!dash_fs_matches_size(file, size)) return false;
+        if (!strcmp(path, file)) found = true;
+    }
+    return false;
+}
+
+static bool copy_remote_tree(smb_conn_t *conn, const char *remote_dir,
+                             const char *local_dir, FILE *index, unsigned depth)
+{
+    if (depth > 32 || !dash_fs_mkdir(local_dir)) return false;
+    /* One bounded page per level, off the thread stack. */
+    smb_dirent_t *ents = malloc(32 * sizeof(*ents));
+    if (!ents) return false;
+    smb_search_t search = {0};
+    bool ok = true;
+    while (ok && !search.done)
+    {
+        int n = smb_list_page(conn, remote_dir + 1, ents, 32, &search);
+        if (n < 0 || cancelled()) ok = false;
+        for (int i = 0; ok && i < n; ++i)
         {
-            if (!copy_remote_tree(conn, remote, local))
-                return false;
-        }
-        else
-        {
-            uint32_t cap = ents[i].size ? ents[i].size : 0xFFFFFFFFu;
-            if (ents[i].size == 0xFFFFFFFFu)
-                return false;
-            if (!smb_read_file(conn, remote, local, cap))
-                return false;
+            char remote[192], local[DASH_MAX_PATH];
+            const char *name = ents[i].name;
+            if (cancelled() || !dash_fs_valid_name(name) ||
+                strlen(remote_dir) + strlen(name) + 2 > sizeof(remote) ||
+                strlen(local_dir) + strlen(name) + 2 > sizeof(local))
+            {
+                ok = false;
+                break;
+            }
+            lv_snprintf(remote, sizeof(remote), "%s\\%s", remote_dir, name);
+            /* The scanner stores a canonical lowercase executable path. */
+            if (depth == 0 && !strcasecmp(name, "default.xbe")) name = "default.xbe";
+            lv_snprintf(local, sizeof(local), "%s%c%s", local_dir, DASH_PATH_SEPARATOR, name);
+            if (ents[i].is_dir)
+                ok = copy_remote_tree(conn, remote, local, index, depth + 1);
+            else
+            {
+                uint16_t len = (uint16_t)strlen(local);
+                uint32_t size = ents[i].size;
+                ok = smb_read_file(conn, remote, local, size) &&
+                     dash_fs_matches_size(local, size) &&
+                     fwrite(&len, sizeof(len), 1, index) == 1 &&
+                     fwrite(local, 1, len, index) == len &&
+                     fwrite(&size, sizeof(size), 1, index) == 1;
+            }
         }
     }
-    return true;
+    free(ents);
+    return ok;
 }
 
-bool dash_smb_prepare_launch(const char *path, char *err, size_t err_len)
+static bool verify_index(const char *index_path, const char *key, const char *path)
 {
+    char previous[3 * SMB_BUF_SIZE + 12];
+    size_t bytes = strlen(key) + 1;
+    FILE *index = fopen(index_path, "rb");
+    if (!index) return false;
+    bool ok = bytes <= sizeof(previous) && fread(previous, 1, bytes, index) == bytes &&
+              !memcmp(previous, key, bytes) && cache_complete(index, path);
+    fclose(index);
+    return ok;
+}
+
+static bool dash_smb_prepare_launch(const char *path, char *err, size_t err_len)
+{
+    char root[DASH_MAX_PATH], folder[64], remote[192], local[DASH_MAX_PATH];
+    char index_dir[DASH_MAX_PATH], index_path[DASH_MAX_PATH];
+    char key[3 * SMB_BUF_SIZE + 12];
     smb_conn_t *conn = NULL;
-    char root[DASH_MAX_PATH];
-    char folder[DASH_MAX_PATH];
-    char remote[192];
-    const char *rel;
-    const char *slash;
-
-    if (!dash_smb_is_cache_path(path))
-        return true;
-    if (dash_launcher_is_launchable(path))
-        return true;
-
+    if (!dash_smb_is_cache_path(path)) return true;
     cache_root(root, sizeof(root));
-    rel = path + strlen(root);
-    if (*rel == '/' || *rel == '\\')
-        rel++;
-    strncpy(folder, rel, sizeof(folder) - 1);
-    folder[sizeof(folder) - 1] = '\0';
-    slash = strpbrk(folder, "/\\");
-    if (slash)
-        folder[slash - folder] = '\0';
+    const char *rel = path + strlen(root) + 1;
+    const char *slash = strpbrk(rel, "/\\");
+    lv_snprintf(err, err_len, "Could not copy the network game.");
+    if (!slash || (size_t)(slash - rel) >= sizeof(folder) || !dash_fs_valid_name(slash + 1))
+        return false;
+    memcpy(folder, rel, slash - rel);
+    folder[slash - rel] = '\0';
+    if (!dash_fs_valid_name(folder) || !active.server[0] || !active.share[0])
+        return false;
 
+    lv_snprintf(local, sizeof(local), "%s%c%s", root, DASH_PATH_SEPARATOR, folder);
+    lv_snprintf(remote, sizeof(remote), "\\%s", folder);
+    lv_snprintf(index_dir, sizeof(index_dir), "%s%csmb-index", data_root(), DASH_PATH_SEPARATOR);
+    lv_snprintf(index_path, sizeof(index_path), "%s%c%s", index_dir, DASH_PATH_SEPARATOR, folder);
+    lv_snprintf(key, sizeof(key), "HX1\n%s\n%s\n%s\n", active.server, active.share, active.user);
+    size_t bytes = strlen(key) + 1;
+    if (verify_index(index_path, key, path)) return true;
+    if (cancelled() || !dash_fs_mkdir(root) || !dash_fs_mkdir(index_dir)) return false;
     if (!smb_open(&conn))
     {
         lv_snprintf(err, err_len, "%s", smb_status);
         return false;
     }
-
-    lv_snprintf(remote, sizeof(remote), "\\%s", folder);
-    {
-        char local[DASH_MAX_PATH];
-        lv_snprintf(local, sizeof(local), "%s%c%s", root, DASH_PATH_SEPARATOR, folder);
-        if (!copy_remote_tree(conn, remote, local))
-        {
-            smb_disconnect(conn);
-            lv_snprintf(err, err_len, "Could not copy the network game.");
-            return false;
-        }
-    }
+    FILE *index = fopen(index_path, "wb");
+    uint16_t end = 0;
+    bool ok = index && fwrite(key, 1, bytes, index) == bytes &&
+              copy_remote_tree(conn, remote, local, index, 0) && !cancelled() &&
+              fwrite(&end, sizeof(end), 1, index) == 1;
+    if (index && fclose(index)) ok = false;
     smb_disconnect(conn);
-    if (!dash_launcher_is_launchable(path))
+    if (ok) ok = verify_index(index_path, key, path);
+    if (!ok) remove(index_path);
+    return ok;
+}
+
+static struct {
+    char path[DASH_MAX_PATH], error[128];
+    int db_id;
+    dash_smb_ready_t ready;
+    SDL_Thread *thread;
+    SDL_atomic_t done;
+    bool ok;
+    lv_obj_t *label;
+    lv_timer_t *timer;
+} smb_job;
+
+static int prepare_thread(void *unused)
+{
+    (void)unused;
+    if (begin_operation(true))
     {
-        lv_snprintf(err, err_len, "The copied network game is not launchable.");
-        return false;
+        smb_job.ok = dash_smb_prepare_launch(smb_job.path, smb_job.error, sizeof(smb_job.error));
+        end_operation();
     }
-    return true;
+    SDL_AtomicSet(&smb_job.done, 1);
+    return 0;
+}
+
+static void copy_closed(lv_event_t *event)
+{
+    (void)event;
+    smb_job.label = NULL;
+    SDL_AtomicSet(&copy_cancelled, 1);
+}
+
+static void copy_tick(lv_timer_t *timer)
+{
+    if (!SDL_AtomicGet(&smb_job.done)) return;
+    SDL_WaitThread(smb_job.thread, NULL);
+    smb_job.thread = NULL;
+    lv_timer_del(timer);
+    smb_job.timer = NULL;
+    if (!smb_job.label) return; /* The user backed out while copying. */
+    if (!smb_job.ok)
+    {
+        lv_label_set_text(smb_job.label, smb_job.error);
+        return;
+    }
+
+    /* File parsing, BIOS checks, dialogs and history belong to the UI thread. */
+    int key = LV_KEY_ESC;
+    lv_event_send(lv_obj_get_parent(smb_job.label), LV_EVENT_KEY, &key);
+    if (dash_launcher_is_launchable(smb_job.path))
+        smb_job.ready(smb_job.path, smb_job.db_id);
+    else if (!dash_focus_in_menu())
+        lv_label_set_text(lv_label_create(container_open()), "The network game is not launchable.");
+}
+
+void dash_smb_launch(const char *path, int db_id, dash_smb_ready_t ready)
+{
+    if (smb_job.thread || smb_job.label || !ready || !dash_smb_is_cache_path(path) ||
+        strlen(path) >= sizeof(smb_job.path))
+        return;
+
+    strcpy(smb_job.path, path);
+    strcpy(smb_job.error, "Could not start the network copy.");
+    smb_job.ready = ready;
+    smb_job.db_id = db_id;
+    smb_job.ok = false;
+    SDL_AtomicSet(&copy_cancelled, 0);
+    SDL_AtomicSet(&smb_job.done, 0);
+
+    lv_obj_t *window = container_open();
+    smb_job.label = lv_label_create(window);
+    lv_obj_set_width(smb_job.label, 480);
+    lv_label_set_long_mode(smb_job.label, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(smb_job.label, "Preparing network game...  Back to cancel.");
+    lv_obj_add_event_cb(window, copy_closed, LV_EVENT_DELETE, NULL);
+    smb_job.timer = lv_timer_create(copy_tick, 50, NULL);
+    if (smb_job.timer)
+        smb_job.thread = SDL_CreateThreadWithStackSize(prepare_thread, "smb_copy", 128 * 1024, NULL);
+    if (!smb_job.thread)
+    {
+        if (smb_job.timer) lv_timer_del(smb_job.timer);
+        smb_job.timer = NULL;
+        lv_label_set_text(smb_job.label, smb_job.error);
+    }
+}
+
+void dash_smb_shutdown(void)
+{
+    SDL_AtomicSet(&copy_cancelled, 1);
+    if (smb_job.timer) lv_timer_del(smb_job.timer);
+    smb_job.timer = NULL;
+    if (smb_job.thread) SDL_WaitThread(smb_job.thread, NULL);
+    smb_job.thread = NULL;
+    if (smb_lock) SDL_DestroyMutex(smb_lock);
+    smb_lock = NULL;
 }
