@@ -23,7 +23,7 @@ void EnterCriticalSection(CRITICAL_SECTION *cs);
 void LeaveCriticalSection(CRITICAL_SECTION *cs);
 void *FindFirstFileA(const char *path, WIN32_FIND_DATA *findData);
 int FindNextFileA(void *hFindFile, WIN32_FIND_DATA *findData);
-void FindClose(void *hFindFile);
+int FindClose(void *hFindFile);
 unsigned long GetFileAttributes(const char *path);
 
 #define FindFirstFile FindFirstFileA

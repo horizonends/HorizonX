@@ -7,10 +7,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+/* lwIP defines close(s) as a socket macro. SDL_RWclose expands to the
+ * stream's close member on NXDK, which must keep its original name. */
+#ifdef NXDK
+#undef close
+#endif
+
 #define MUSIC_MAX_BYTES (2 * 1024 * 1024)
 
 static bool music_enabled = false;
 static uint8_t music_volume = 70;
+static uint8_t playback_volume = 70; /* guarded by music_mutex */
 static uint8_t ui_volume = 70;
 static bool audio_ready = false;
 static SDL_AudioDeviceID audio_dev;
@@ -77,14 +84,14 @@ static void audio_cb(void *userdata, Uint8 *stream, int len)
     (void)userdata;
     SDL_memset(stream, 0, len);
     music_lock();
-    if (!music_enabled || wav_buf == NULL || wav_len == 0)
+    if (wav_buf == NULL || wav_len == 0)
     {
         music_unlock();
         return;
     }
 
     int filled = 0;
-    int volume = (int)music_volume * SDL_MIX_MAXVOLUME / 100;
+    int volume = (int)playback_volume * SDL_MIX_MAXVOLUME / 100;
     while (filled < len)
     {
         Uint32 remain = wav_len - wav_pos;
@@ -188,12 +195,22 @@ static void play_file(const char *path)
     Uint8 *buf = NULL;
     Uint32 len = 0;
 
-    if (path == NULL)
-        return;
-    if (playing_path[0] && strcmp(playing_path, path) == 0 && wav_buf)
+    if (path && playing_path[0] && strcmp(playing_path, path) == 0 && wav_buf)
         return;
 
-    if (SDL_LoadWAV(path, &spec, &buf, &len) == NULL)
+    /* Once focus changes, no failure loading the new track should leave
+     * the previous title playing. Check the file size before allocating. */
+    dash_music_stop();
+    if (!path || !*path) return;
+    SDL_RWops *source = SDL_RWFromFile(path, "rb");
+    if (!source) return;
+    Sint64 file_size = SDL_RWsize(source);
+    if (file_size <= 0 || file_size > MUSIC_MAX_BYTES + 4096)
+    {
+        SDL_RWclose(source);
+        return;
+    }
+    if (SDL_LoadWAV_RW(source, 1, &spec, &buf, &len) == NULL)
         return;
     if (len == 0 || len > MUSIC_MAX_BYTES)
     {
@@ -210,7 +227,7 @@ static void play_file(const char *path)
     }
 
     music_lock();
-    unload_wav_locked();
+    playback_volume = music_volume;
     wav_buf = buf;
     wav_len = len;
     wav_pos = 0;
@@ -315,6 +332,20 @@ void dash_music_save(void)
 
 void dash_music_apply_settings(void)
 {
-    if (!music_enabled)
-        dash_music_stop();
+    music_lock();
+    playback_volume = music_volume;
+    if (!music_enabled) unload_wav_locked();
+    music_unlock();
+}
+
+void dash_music_shutdown(void)
+{
+    if (audio_dev)
+    {
+        SDL_CloseAudioDevice(audio_dev);
+        audio_dev = 0;
+    }
+    dash_music_stop();
+    if (music_mutex) SDL_DestroyMutex(music_mutex);
+    music_mutex = NULL;
 }

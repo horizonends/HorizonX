@@ -12,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 #include <errno.h>
+#include <ctype.h>
 
 #ifdef NXDK
 #include <lwip/sockets.h>
@@ -37,6 +38,7 @@
 #define HTTPS_TIMEOUT_SEC 30
 #define HTTPS_MAX_REDIRECTS 6
 #define HTTPS_HEADER_MAX 8192
+#define HTTPS_URL_MAX 4096
 #define HTTPS_IOBUF_LEN BR_SSL_BUFSIZE_BIDI
 
 typedef struct {
@@ -298,7 +300,7 @@ static int parse_https_url(const char *url, char *host, size_t host_len,
     const char *colon;
     size_t hlen;
 
-    if (strncmp(url, "https://", 8) != 0)
+    if (strpbrk(url, " \r\n\t") || strncmp(url, "https://", 8) != 0)
         return 0;
     p = url + 8;
     slash = strchr(p, '/');
@@ -483,7 +485,7 @@ static int tls_read_line(tls_session_t *tls, char *buf, size_t buf_len)
     return -1;
 }
 
-static int header_name_eq(const char *line, const char *name)
+static int field_eq(const char *line, const char *name, char terminator)
 {
     size_t n = strlen(name);
     size_t i;
@@ -498,7 +500,7 @@ static int header_name_eq(const char *line, const char *name)
         if (a != b)
             return 0;
     }
-    return line[n] == ':';
+    return line[n] == terminator;
 }
 
 static const char *header_value(const char *line)
@@ -526,7 +528,7 @@ typedef struct {
 
 static int sink_write(body_sink_t *sink, const unsigned char *data, size_t len)
 {
-    if (sink->got + len > sink->max_bytes)
+    if (len > sink->max_bytes - sink->got)
         return 0;
     if (sink->fp)
     {
@@ -584,36 +586,30 @@ static int read_chunked(tls_session_t *tls, body_sink_t *sink)
         char *end = NULL;
         if (tls_read_line(tls, line, sizeof(line)) < 0)
             return 0;
+        if (!isxdigit((unsigned char)line[0])) return 0;
+        errno = 0;
         chunk = strtoul(line, &end, 16);
-        if (end == line)
+        if (errno || (*end && *end != ';') || chunk > sink->max_bytes - sink->got)
             return 0;
-        if (chunk == 0)
+        if (!chunk)
         {
-            /* Trailer lines until a blank line. */
-            while (tls_read_line(tls, line, sizeof(line)) > 0)
-                ;
-            return 1;
+            int n;
+            do { n = tls_read_line(tls, line, sizeof(line)); } while (n > 0);
+            return n == 0;
         }
-        if (!read_exact(tls, sink, (size_t)chunk))
-            return 0;
-        if (tls_read_line(tls, line, sizeof(line)) < 0)
+        if (!read_exact(tls, sink, (size_t)chunk) || tls_read_line(tls, line, sizeof(line)) != 0)
             return 0;
     }
 }
 
-static int read_until_close(tls_session_t *tls, body_sink_t *sink)
+/* A closed connection cannot prove the asset was complete. Accept only
+ * a single, explicit framing mechanism and require its terminator. */
+static int read_body(tls_session_t *tls, body_sink_t *sink, long content_length, int chunked)
 {
-    unsigned char buf[1024];
-    for (;;)
-    {
-        int n = br_sslio_read(&tls->ioc, buf, sizeof(buf));
-        if (n < 0)
-            return sink->got > 0;
-        if (n == 0)
-            return 1;
-        if (!sink_write(sink, buf, (size_t)n))
-            return 0;
-    }
+    if (chunked) return content_length < 0 && read_chunked(tls, sink);
+    if (content_length < 0 || (size_t)content_length > sink->max_bytes) return 0;
+    sink->total = (size_t)content_length;
+    return read_exact(tls, sink, sink->total);
 }
 
 static int clock_ready(char *err, size_t err_len)
@@ -632,9 +628,9 @@ static int do_request(const char *url, body_sink_t *sink, int *status_out,
                       char *redirect, size_t redirect_len, char *err, size_t err_len)
 {
     char host[256];
-    char path[1024];
-    char req[1400];
-    char line[8192];
+    char path[HTTPS_URL_MAX];
+    char req[HTTPS_URL_MAX + 512];
+    char line[HTTPS_HEADER_MAX];
     int port = 443;
     int fd;
     int status = 0;
@@ -695,15 +691,24 @@ static int do_request(const char *url, body_sink_t *sink, int *status_out,
         }
         if (n == 0)
             break;
-        if (header_name_eq(line, "Content-Length"))
-            content_length = strtol(header_value(line), NULL, 10);
-        else if (header_name_eq(line, "Transfer-Encoding") &&
-                 strstr(header_value(line), "chunked") != NULL)
-            chunked = 1;
-        else if (header_name_eq(line, "Location"))
+        const char *value = header_value(line);
+        if (field_eq(line, "Content-Length", ':'))
         {
-            strncpy(redirect, header_value(line), redirect_len - 1);
-            redirect[redirect_len - 1] = '\0';
+            char *end;
+            if (content_length >= 0 || !isdigit((unsigned char)*value)) goto bad_header;
+            errno = 0;
+            content_length = strtol(value, &end, 10);
+            if (errno || *end || content_length < 0) goto bad_header;
+        }
+        else if (field_eq(line, "Transfer-Encoding", ':'))
+        {
+            if (chunked || !field_eq(value, "chunked", '\0')) goto bad_header;
+            chunked = 1;
+        }
+        else if (field_eq(line, "Location", ':'))
+        {
+            if (strlen(value) >= redirect_len) goto bad_header;
+            strcpy(redirect, value);
         }
     }
 
@@ -714,24 +719,13 @@ static int do_request(const char *url, body_sink_t *sink, int *status_out,
         goto done;
     }
 
-    if (content_length > 0)
-        sink->total = (size_t)content_length;
-    if (content_length > (long)sink->max_bytes)
-    {
-        set_err(err, err_len, "Update download is too large");
-        goto done;
-    }
-
-    if (chunked)
-        ok = read_chunked(&tls, sink);
-    else if (content_length >= 0)
-        ok = read_exact(&tls, sink, (size_t)content_length);
-    else
-        ok = read_until_close(&tls, sink);
-
+    ok = read_body(&tls, sink, content_length, chunked);
     if (!ok)
-        set_err(err, err_len, "Update download failed");
+        set_err(err, err_len, "Incomplete or invalid update response");
+    goto done;
 
+bad_header:
+    set_err(err, err_len, "Invalid update response header");
 done:
     tls_close(&tls);
     https_close(fd);
@@ -741,7 +735,7 @@ done:
 static int resolve_redirect(const char *current, const char *location, char *out, size_t out_len)
 {
     char host[256];
-    char path[1024];
+    char path[HTTPS_URL_MAX];
     int port = 443;
 
     if (strncmp(location, "https://", 8) == 0)
@@ -755,19 +749,17 @@ static int resolve_redirect(const char *current, const char *location, char *out
         return 0;
     if (!parse_https_url(current, host, sizeof(host), path, sizeof(path), &port))
         return 0;
-    if (port == 443)
-        snprintf(out, out_len, "https://%s%s", host, location);
-    else
-        snprintf(out, out_len, "https://%s:%d%s", host, port, location);
-    return strlen(out) < out_len;
+    int n = port == 443 ? snprintf(out, out_len, "https://%s%s", host, location)
+                        : snprintf(out, out_len, "https://%s:%d%s", host, port, location);
+    return n > 0 && (size_t)n < out_len;
 }
 
 static bool https_get(const char *url, body_sink_t *sink, int *status,
                       char *err, size_t err_len)
 {
-    char current[1200];
-    char next[1200];
-    char redirect[1024];
+    char current[HTTPS_URL_MAX];
+    char next[HTTPS_URL_MAX];
+    char redirect[HTTPS_URL_MAX];
     int hop;
 
     if (!clock_ready(err, err_len) || !ensure_roots(err, err_len))
@@ -860,14 +852,13 @@ bool dash_https_get_file(const char *url, const char *path, size_t max_bytes, si
         remove(path);
         return false;
     }
-    if (fflush(fp) != 0)
+    int flushed = fflush(fp);
+    if (fclose(fp) != 0 || flushed != 0)
     {
-        fclose(fp);
         remove(path);
         set_err(err, err_len, "Could not finish writing the update file");
         return false;
     }
-    fclose(fp);
     if (status != 200)
     {
         remove(path);

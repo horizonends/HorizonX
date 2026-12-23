@@ -12,6 +12,7 @@ extern "C" {
 
 #include <stdbool.h>
 
+#define DASH_KB_MODE_PASSWORD 2  /* Masked full keyboard, cleared on close */
 #define DASH_KB_MODE_FULL    0   /* Full daisywheel (letters, numbers, symbols) */
 #define DASH_KB_MODE_NUMERIC 1   /* Numeric strip (0-9, . : / -)               */
 
@@ -20,9 +21,10 @@ void dash_keyboard_init(void);
 
 /* Open the keyboard overlay.
  * buf/buf_size: caller's text buffer (edited in-place).
- * mode: DASH_KB_MODE_FULL or DASH_KB_MODE_NUMERIC.
+ * mode: DASH_KB_MODE_FULL, DASH_KB_MODE_NUMERIC or DASH_KB_MODE_PASSWORD.
  * on_done: called when user confirms (START). NULL if not needed.
- *          NOT called on cancel (BACK) — buffer is restored. */
+ *          On cancel (BACK) ordinary text is restored. Password buffers
+ *          are cleared on cancel and after the confirmation callback. */
 void dash_keyboard_open(char *buf, int buf_size, int mode, void (*on_done)(void));
 
 /* Close the keyboard programmatically. */

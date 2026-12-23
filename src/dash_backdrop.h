@@ -12,6 +12,7 @@ struct _lv_obj_t;
 
 /* Create the backdrop layer (call once during dash_create, before other layers) */
 void dash_backdrop_create(struct _lv_obj_t *parent);
+void dash_backdrop_refresh_accent(void);
 
 /* Update the backdrop with fanart from the focused tile's directory.
  * Pass the thumbnail path (default.tbn) — the function looks for fanart.jpg
