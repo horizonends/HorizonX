@@ -1187,6 +1187,9 @@ static void dash_scroller_show_empty(void)
     }
     if (search_query[0])
         lv_label_set_text_fmt(empty_page_label, "No matches for \"%s\"", search_query);
+    else if (parsers[page_current] && strcmp(parsers[page_current]->page_title, "Network") == 0 &&
+             dash_smb_status()[0])
+        lv_label_set_text(empty_page_label, dash_smb_status());
     else if (parsers[page_current])
         lv_label_set_text_fmt(empty_page_label, "No content in %s", parsers[page_current]->page_title);
     else
@@ -1518,6 +1521,9 @@ static int db_scan_thread_f(void *param)
     item_strings_callback_t item_cb;
     lv_memset(&item_cb, 0, sizeof(item_strings_callback_t));
 
+    if (strcmp(p->page_title, "Network") == 0)
+        dash_smb_scan();
+
     if (strcmp(p->page_title, "Recent") == 0)
     {
         lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_GET_RECENT,
@@ -1665,6 +1671,13 @@ void dash_scroller_rescan_page(const char *page_title)
         return;
     }
 
+    /* Network titles come from the SMB share, not a local path scan. */
+    if (page_title && strcmp(page_title, "Network") == 0)
+    {
+        dash_scroller_reload_page(page_title);
+        return;
+    }
+
     /* Clear existing tiles from the scroller */
     dash_scroller_clear_page(page_title);
 
@@ -1722,8 +1735,9 @@ void dash_scroller_apply_view(void)
 
 void dash_scroller_set_page()
 {
-    toml_array_t *pages = toml_array_in(dash_search_paths, "pages");
-    int page_max = LV_MIN(toml_array_nelem(pages), DASH_MAX_PAGES);
+    int page_max = dash_scroller_get_page_count();
+    if (page_max < 1)
+        page_max = 1;
     page_current = LV_CLAMP(0, page_current, page_max - 1);
 
     dash_printf(LEVEL_TRACE, "[PAGE] dash_scroller_set_page: page_current=%d page_max=%d\n",
@@ -1868,9 +1882,9 @@ void dash_scroller_scan_db()
         if (name_str.ok && strcmp(name_str.u.s, "Favorites") == 0)
             toml_has_favorites = true;
     }
-    /* Keep one slot free for the built-in Favorites page. */
-    if (!toml_has_favorites && dash_num_pages >= DASH_MAX_PAGES)
-        dash_num_pages = DASH_MAX_PAGES - 1;
+    /* Keep slots free for the built-in Favorites and Network pages. */
+    if (dash_num_pages > DASH_MAX_PAGES - 2)
+        dash_num_pages = DASH_MAX_PAGES - 2;
 
 
     /* Clean up old parsers */
@@ -1967,6 +1981,62 @@ void dash_scroller_scan_db()
             parsers[i] = parser;
             lv_memset(parser, 0, sizeof(parse_handle_t));
             strncpy(parser->page_title, "Favorites", sizeof(parser->page_title) - 1);
+
+            lv_obj_t *scroller = lv_obj_create(rail_wrap);
+            parser->scroller = scroller;
+            parser->tile = scroller;
+            lv_obj_update_layout(rail_wrap);
+            lv_coord_t wrap_w = lv_obj_get_width(rail_wrap);
+            lv_coord_t wrap_h = lv_obj_get_height(rail_wrap);
+            lv_obj_set_size(scroller, wrap_w, wrap_h);
+            lv_obj_set_pos(scroller, 0, 0);
+            lv_obj_set_style_bg_opa(scroller, LV_OPA_TRANSP, LV_PART_MAIN);
+            lv_obj_set_style_border_width(scroller, 0, LV_PART_MAIN);
+            lv_obj_set_style_pad_all(scroller, 0, LV_PART_MAIN);
+            lv_obj_set_style_radius(scroller, 0, LV_PART_MAIN);
+            lv_obj_clear_flag(scroller, LV_OBJ_FLAG_SCROLLABLE);
+
+            title_t *t = lv_mem_alloc(sizeof(title_t));
+            t->db_id = -1;
+            t->jpg_info = NULL;
+            strcpy(t->title, "No item selected");
+            lv_obj_t *null_item = lv_obj_create(scroller);
+            null_item->user_data = t;
+            lv_obj_add_flag(null_item, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_size(null_item, 0, 0);
+            lv_group_add_obj(lv_group_get_default(), null_item);
+            lv_obj_add_event_cb(null_item, item_selection_callback, LV_EVENT_KEY, NULL);
+            lv_obj_add_event_cb(null_item, item_selection_callback, LV_EVENT_FOCUSED, NULL);
+
+            if (i != page_current)
+                lv_obj_add_flag(scroller, LV_OBJ_FLAG_HIDDEN);
+
+            parser->db_scan_thread = SDL_CreateThread(db_scan_thread_f, "game_parser_thread", parser);
+            dash_num_pages++;
+        }
+    }
+
+    /* Built-in Network page for the SMB library. */
+    {
+        bool has_network = false;
+        int count = 0;
+        for (int i = 0; i < DASH_MAX_PAGES; i++)
+        {
+            if (parsers[i])
+            {
+                count = i + 1;
+                if (strcmp(parsers[i]->page_title, "Network") == 0)
+                    has_network = true;
+            }
+        }
+        if (!has_network && count < DASH_MAX_PAGES)
+        {
+            int i = count;
+            parse_handle_t *parser = lv_mem_alloc(sizeof(parse_handle_t));
+            assert(parser);
+            parsers[i] = parser;
+            lv_memset(parser, 0, sizeof(parse_handle_t));
+            strncpy(parser->page_title, "Network", sizeof(parser->page_title) - 1);
 
             lv_obj_t *scroller = lv_obj_create(rail_wrap);
             parser->scroller = scroller;

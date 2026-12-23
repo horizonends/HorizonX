@@ -234,6 +234,7 @@ bool db_init(char *err_msg, int err_msg_len)
     dash_music_init();
     dash_parental_init();
     dash_lang_init();
+    dash_smb_init();
 
     return !need_game_rebuild;
 }

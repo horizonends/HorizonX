@@ -86,7 +86,7 @@ static void section_header(lv_obj_t *body, const char *title_text, const char *s
 /* ══════════════════════════════════════════════════════════════════
  *  Toggle row system — reusable for any section with bool toggles
  * ══════════════════════════════════════════════════════════════════ */
-#define MAX_TOGGLE_ROWS 24
+#define MAX_TOGGLE_ROWS 32
 
 typedef enum {
     ROW_TOGGLE,
@@ -703,6 +703,19 @@ static void build_network(lv_obj_t *body)
     lv_snprintf(speed, sizeof(speed), "%d Mbps", info.link_speed_mbps);
     create_readout_new(body, "Link Speed", speed, false);
 
+    create_text_row(body, "SMB server",
+        "PC or NAS address for the network library.",
+        dash_smb_server_buf(), dash_smb_buf_size(), false);
+    create_text_row(body, "SMB share",
+        "Share name that holds the game folders.",
+        dash_smb_share_buf(), dash_smb_buf_size(), false);
+    create_text_row(body, "SMB user",
+        "Leave blank for a guest share.",
+        dash_smb_user_buf(), dash_smb_buf_size(), false);
+    create_text_row(body, "SMB password",
+        "Password for the SMB share.",
+        dash_smb_password_buf(), dash_smb_buf_size(), false);
+
     /* Set initial visibility and read-only state */
     net_update_visibility();
 }
@@ -922,6 +935,8 @@ static void settings_on_close(void)
     dash_music_apply_settings();
     dash_parental_commit_password();
     dash_lang_save();
+    dash_smb_save();
+    dash_scroller_rescan_page("Network");
     dash_statusbar_refresh();
     dash_scroller_apply_view();
     dash_theme_apply();
