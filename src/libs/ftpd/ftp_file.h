@@ -38,10 +38,11 @@ typedef struct
     char path[_MAX_LFN];
     int cache_index;
     char cache_buf[2][FILE_CACHE_SIZE + TCP_MSS] __attribute__((aligned(PAGE_SIZE)));
-    ULONGLONG write_total;
-    ULONGLONG bytes_cached;
+    uint64_t upload_bytes;
+    uint32_t bytes_cached;
+    BOOL write_pending;
+    BOOL write_failed;
     HANDLE write_complete;
-    BOOL opened_for_write;
 } fil_handle_t;
 
 #define DIR dir_handle_t
@@ -80,7 +81,8 @@ typedef enum
     FR_LOCKED,              /* (16) The operation is rejected according to the file sharing policy */
     FR_NOT_ENOUGH_CORE,     /* (17) LFN working buffer could not be allocated */
     FR_TOO_MANY_OPEN_FILES, /* (18) Number of open files > FF_FS_LOCK */
-    FR_INVALID_PARAMETER    /* (19) Given parameter is invalid */
+    FR_INVALID_PARAMETER,   /* (19) Given parameter is invalid */
+    FR_FILE_TOO_LARGE       /* (20) Upload exceeds the FATX file size limit */
 } FRESULT;
 
 #define AM_RDO 0x01 /* Read only */
@@ -96,7 +98,7 @@ FRESULT ftps_f_unlink(const char *path);
 FRESULT ftps_f_open(FIL *fp, const char *path, uint8_t mode);
 size_t ftps_f_size(FIL *fp);
 FRESULT ftps_f_close(FIL *fp);
-FRESULT ftps_f_write(FIL *fp, struct pbuf *p, uint32_t buflen, uint32_t *written);
+FRESULT ftps_f_write(FIL *fp, struct pbuf *p);
 FRESULT ftps_f_read(FIL *fp, void *buffer, uint32_t len, uint32_t *read, uint32_t position);
 FRESULT ftps_f_mkdir(const char *path);
 FRESULT ftps_f_rename(const char *from, const char *to);

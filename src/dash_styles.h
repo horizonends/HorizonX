@@ -136,6 +136,7 @@ extern lv_style_t mono_small_style;
 extern lv_style_t meta_pill_style;
 
 void dash_styles_init(lv_color_t theme_colour);
+void dash_styles_set_accent(lv_color_t theme_colour);
 void dash_styles_deinit(void);
 
 #ifdef __cplusplus

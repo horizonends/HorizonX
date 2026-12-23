@@ -202,6 +202,21 @@ static void handle_screenshot(SOCKET_TYPE fd)
 static dash_snapshot_fn snapshot_fns[DASH_SNAPSHOT_MAX];
 static int snapshot_fn_count = 0;
 
+int dash_snapshot_printf(char *buf, int size, const char *format, ...)
+{
+    if (!buf || size <= 0) return 0;
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(buf, size, format, args);
+    va_end(args);
+    if (n < 0)
+    {
+        buf[0] = '\0';
+        return 0;
+    }
+    return n < size ? n : size - 1;
+}
+
 void dash_snapshot_register(dash_snapshot_fn fn)
 {
     if (snapshot_fn_count < DASH_SNAPSHOT_MAX)
@@ -215,11 +230,19 @@ static void handle_status(SOCKET_TYPE fd)
     int pos = 0;
     pos += snprintf(buf + pos, sizeof(buf) - pos, "OK\n");
 
-    for (int i = 0; i < snapshot_fn_count; i++) {
-        int wrote = snapshot_fns[i](buf + pos, (int)(sizeof(buf) - pos));
-        if (wrote > 0) pos += wrote;
+    /* The server owns this client until the command returns. Release the
+     * log lock first so a UI thread logging while it draws cannot deadlock.
+     * Hold the UI lock while reading the keyboard, panel and tile state. */
+    SDL_UnlockMutex(clients_mutex);
+    lvgl_getlock();
+    for (int i = 0; i < snapshot_fn_count && pos < (int)sizeof(buf) - 1; i++) {
+        int left = (int)sizeof(buf) - pos;
+        int wrote = snapshot_fns[i](buf + pos, left);
+        if (wrote > 0) pos += wrote < left ? wrote : left - 1;
     }
-
+    lvgl_removelock();
+    SDL_LockMutex(clients_mutex);
+    buf[pos] = '\0';
     send_str(fd, buf);
 }
 
@@ -664,6 +687,8 @@ void dash_remote_log(const char *fmt, ...)
     va_end(args);
 
     if (n <= 0) return;
+
+    if (n > (int)sizeof(buf) - 2) n = (int)sizeof(buf) - 2;
 
     /* Ensure newline */
     if (buf[n - 1] != '\n')
