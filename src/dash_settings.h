@@ -137,7 +137,8 @@ typedef struct dash_settings {
     bool custom_dns;               /* true = use dns1/dns2, false = auto */
     char dns1[16];                 /* primary DNS server */
     char dns2[16];                 /* secondary DNS server */
-    uint8_t _padding[16];          /* future expansion */
+    uint8_t library_view;          /* 0=rail, 1=grid, 2=list */
+    uint8_t _padding[15];          /* future expansion */
 } dash_settings_t;
 
 void dash_settings_open(void);

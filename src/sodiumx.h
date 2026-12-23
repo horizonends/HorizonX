@@ -203,6 +203,7 @@ typedef struct
     bool meta_cached;
     jpg_info_t *jpg_info;
     lv_obj_t *shadow_img;
+    lv_obj_t *title_lbl;
 } title_t;
 
 #ifndef NANO_DEBUG_LEVEL

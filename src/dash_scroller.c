@@ -647,11 +647,211 @@ static void update_indicator_dots(int sel, int total)
     }
 }
 
+
+#define DASH_VIEW_RAIL 0
+#define DASH_VIEW_GRID 1
+#define DASH_VIEW_LIST 2
+
+static int library_view(void)
+{
+    int view = dash_settings.library_view;
+    if (view < DASH_VIEW_RAIL || view > DASH_VIEW_LIST)
+        return DASH_VIEW_RAIL;
+    return view;
+}
+
+static int grid_columns(void)
+{
+    return (lv_obj_get_width(lv_scr_act()) <= 640) ? 4 : 6;
+}
+
+static void tile_set_focus_ring(lv_obj_t *tile, bool focused)
+{
+    bool was_focused = (lv_obj_get_style_border_width(tile, LV_PART_MAIN) == 3);
+    if (focused == was_focused)
+        return;
+    if (focused)
+    {
+        lv_obj_set_style_bg_color(tile, dash_accent_color, LV_PART_MAIN);
+        lv_obj_set_style_border_width(tile, 3, LV_PART_MAIN);
+        lv_obj_set_style_border_color(tile, dash_accent_color, LV_PART_MAIN);
+        lv_obj_set_style_border_opa(tile, LV_OPA_COVER, LV_PART_MAIN);
+    }
+    else
+    {
+        lv_obj_set_style_bg_color(tile, EF_BG2, LV_PART_MAIN);
+        lv_obj_set_style_border_width(tile, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(tile, EF_FG, LV_PART_MAIN);
+        lv_obj_set_style_border_opa(tile, 51, LV_PART_MAIN);
+    }
+}
+
+static void tile_fit_art(title_t *td, lv_coord_t target_w, lv_coord_t target_h)
+{
+    if (!td || !td->jpg_info || !td->jpg_info->canvas || td->jpg_info->w <= 0)
+        return;
+    uint16_t zoom_w = target_w * 256 / td->jpg_info->w;
+    uint16_t zoom_h = target_h * 256 / td->jpg_info->h;
+    lv_img_set_zoom(td->jpg_info->canvas, LV_MIN(zoom_w, zoom_h));
+}
+
+static void tile_show_title(title_t *td, bool show)
+{
+    if (!td || !td->title_lbl)
+        return;
+    if (show)
+        lv_obj_clear_flag(td->title_lbl, LV_OBJ_FLAG_HIDDEN);
+    else
+        lv_obj_add_flag(td->title_lbl, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* Place tiles for grid or list. Rail layout stays in tile_apply_state. */
+static void library_layout_focus(bool animate)
+{
+    (void)animate;
+    if (!rail || !rail_wrap) return;
+    int child_cnt = (int)lv_obj_get_child_cnt(rail);
+    if (child_cnt <= 1) return;
+
+    int last = child_cnt - 1;
+    selected_index = LV_CLAMP(1, selected_index, last);
+    int view = library_view();
+    lv_coord_t wrap_w = lv_obj_get_width(rail_wrap);
+    lv_coord_t wrap_h = lv_obj_get_height(rail_wrap);
+    int cols = grid_columns();
+    lv_coord_t gap = 12;
+    lv_coord_t tile_w, tile_h, row_h;
+    int scroll = 0;
+
+    if (view == DASH_VIEW_GRID)
+    {
+        tile_w = (wrap_w - gap * (cols + 1)) / cols;
+        tile_h = tile_w * 4 / 3;
+        row_h = tile_h + gap;
+        int row = (selected_index - 1) / cols;
+        int visible_rows = LV_MAX(1, wrap_h / row_h);
+        int first_row = row - visible_rows / 2;
+        if (first_row < 0) first_row = 0;
+        scroll = first_row * row_h;
+    }
+    else
+    {
+        tile_w = wrap_w - 40;
+        tile_h = (wrap_h <= 360) ? 52 : 64;
+        row_h = tile_h + 8;
+        int visible = LV_MAX(1, wrap_h / row_h);
+        int first = (selected_index - 1) - visible / 2;
+        if (first < 0) first = 0;
+        scroll = first * row_h;
+    }
+
+    for (int i = 1; i < child_cnt; i++)
+    {
+        lv_obj_t *tile = lv_obj_get_child(rail, i);
+        title_t *td = tile ? tile->user_data : NULL;
+        bool focused = (i == selected_index);
+        lv_coord_t x, y, w, h;
+
+        lv_anim_del(tile, NULL);
+        if (td && td->jpg_info && td->jpg_info->canvas)
+            lv_anim_del(td->jpg_info->canvas, NULL);
+
+        if (view == DASH_VIEW_GRID)
+        {
+            int idx = i - 1;
+            int r = idx / cols;
+            int c = idx % cols;
+            w = tile_w;
+            h = tile_h;
+            x = gap + c * (tile_w + gap);
+            y = gap + r * row_h - scroll;
+            tile_show_title(td, td && td->jpg_info == NULL);
+        }
+        else
+        {
+            w = tile_w;
+            h = tile_h;
+            x = 20;
+            y = 8 + (i - 1) * row_h - scroll;
+            tile_show_title(td, true);
+            if (td && td->title_lbl)
+            {
+                lv_obj_set_width(td->title_lbl, w - h - 24);
+                lv_obj_align(td->title_lbl, LV_ALIGN_LEFT_MID, h + 12, 0);
+            }
+        }
+
+        lv_obj_set_pos(tile, x, y);
+        lv_obj_set_size(tile, w, h);
+        lv_obj_set_style_opa(tile, focused ? LV_OPA_COVER : OPA_DEFAULT, LV_PART_MAIN);
+        tile_set_focus_ring(tile, focused);
+        tile_fit_art(td, (view == DASH_VIEW_LIST) ? h : w, h);
+        if (td && td->shadow_img)
+            lv_obj_add_flag(td->shadow_img, LV_OBJ_FLAG_HIDDEN);
+        if (y + h < 0 || y > wrap_h)
+            lv_obj_add_flag(tile, LV_OBJ_FLAG_HIDDEN);
+        else
+            lv_obj_clear_flag(tile, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    if (dots_container)
+        lv_obj_add_flag(dots_container, LV_OBJ_FLAG_HIDDEN);
+}
+
 static void rail_update_focus(bool animate)
 {
     if (!rail) return;
     int child_cnt = lv_obj_get_child_cnt(rail);
     if (child_cnt <= 1) return;
+
+    if (library_view() != DASH_VIEW_RAIL)
+    {
+        library_layout_focus(animate);
+        lv_obj_t *focus_tile = lv_obj_get_child(rail, selected_index);
+        if (focus_tile)
+        {
+            title_t *t = focus_tile->user_data;
+            if (t && !t->meta_cached && t->db_id >= 0)
+            {
+                meta_sub_buf[0] = '\0';
+                char cmd[SQL_MAX_COMMAND_LEN];
+                lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_GET_BY_ID, t->db_id);
+                db_command_with_callback(cmd, meta_info_callback, NULL);
+                strncpy(t->meta_subtitle, meta_sub_buf, sizeof(t->meta_subtitle) - 1);
+                t->meta_subtitle[sizeof(t->meta_subtitle) - 1] = '\0';
+                t->meta_cached = true;
+            }
+            if (t)
+            {
+                dash_update_meta(t->title, t->meta_subtitle);
+                dash_update_hero_counter(selected_index - 1, child_cnt - 1);
+                if (t->jpg_info && t->jpg_info->thumb_path)
+                    dash_backdrop_update(t->jpg_info->thumb_path);
+                else
+                    dash_backdrop_update(NULL);
+            }
+        }
+        return;
+    }
+
+    if (dots_container)
+        lv_obj_clear_flag(dots_container, LV_OBJ_FLAG_HIDDEN);
+
+    for (int i = 1; i < child_cnt; i++)
+    {
+        lv_obj_t *tile = lv_obj_get_child(rail, i);
+        title_t *td = tile ? tile->user_data : NULL;
+        lv_obj_clear_flag(tile, LV_OBJ_FLAG_HIDDEN);
+        if (td && td->title_lbl)
+        {
+            lv_obj_set_width(td->title_lbl, DASH_TILE_W - 28);
+            lv_obj_align(td->title_lbl, LV_ALIGN_BOTTOM_LEFT, 14, -12);
+            if (td->jpg_info)
+                lv_obj_add_flag(td->title_lbl, LV_OBJ_FLAG_HIDDEN);
+            else
+                lv_obj_clear_flag(td->title_lbl, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
 
     slots_init();
 
@@ -735,16 +935,39 @@ static void item_selection_callback(lv_event_t *event)
 
         if (key == LV_KEY_RIGHT)
         {
+            if (library_view() == DASH_VIEW_LIST)
+                return;
             if (selected_index < last) selected_index++;
         }
         else if (key == LV_KEY_LEFT)
         {
+            if (library_view() == DASH_VIEW_LIST)
+                return;
             if (selected_index > 1) selected_index--;
+        }
+        else if (key == LV_KEY_DOWN)
+        {
+            int view = library_view();
+            if (view == DASH_VIEW_GRID)
+            {
+                int next = selected_index + grid_columns();
+                if (next <= last) selected_index = next;
+            }
+            else if (view == DASH_VIEW_LIST)
+            {
+                if (selected_index < last) selected_index++;
+            }
+            else
+            {
+                return;
+            }
         }
         else if (key == 'L' || key == 'R')
         {
             /* Fast scroll: jump by 6 tiles (LT/RT triggers) */
             int jump = (key == 'R') ? 6 : -6;
+            if (library_view() == DASH_VIEW_GRID)
+                jump *= grid_columns();
             selected_index = LV_CLAMP(1, selected_index + jump, last);
         }
         else if (key == DASH_PREV_PAGE || key == DASH_NEXT_PAGE)
@@ -810,8 +1033,29 @@ static void item_selection_callback(lv_event_t *event)
         }
         else if (key == LV_KEY_UP)
         {
-            dash_tab_bar_enter_nav(page_current);
-            return;
+            int view = library_view();
+            if (view == DASH_VIEW_GRID)
+            {
+                int prev = selected_index - grid_columns();
+                if (prev >= 1)
+                {
+                    selected_index = prev;
+                }
+                else
+                {
+                    dash_tab_bar_enter_nav(page_current);
+                    return;
+                }
+            }
+            else if (view == DASH_VIEW_LIST && selected_index > 1)
+            {
+                selected_index--;
+            }
+            else
+            {
+                dash_tab_bar_enter_nav(page_current);
+                return;
+            }
         }
         else if (key == LV_KEY_ESC)
         {
@@ -1072,6 +1316,7 @@ static void item_scan_add(lv_obj_t *scroller, item_strings_callback_t *item_cb)
         t->db_id = atoi(item->id);
         t->rail_index = add_count + 1;  /* 1-based: child[0] is spacer */
         t->shadow_img = NULL;
+        t->title_lbl = NULL;
 
         lvgl_getlock();
         shadows_init();
@@ -1106,6 +1351,18 @@ static void item_scan_add(lv_obj_t *scroller, item_strings_callback_t *item_cb)
                 DWORD attr = GetFileAttributes(thumb_check);
                 has_art = (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
             }
+            /* Title label: shown on the rail when art is missing, and always in list view. */
+            lv_obj_t *title_lbl = lv_label_create(tile);
+            lv_obj_set_style_text_font(title_lbl, &dash_font_ui_16, LV_PART_MAIN);
+            lv_obj_set_style_text_color(title_lbl, lv_color_white(), LV_PART_MAIN);
+            lv_obj_set_width(title_lbl, DASH_TILE_W - 28);
+            lv_label_set_text(title_lbl, item->title);
+            lv_label_set_long_mode(title_lbl, LV_LABEL_LONG_DOT);
+            lv_obj_align(title_lbl, LV_ALIGN_BOTTOM_LEFT, 14, -12);
+            t->title_lbl = title_lbl;
+            if (has_art)
+                lv_obj_add_flag(title_lbl, LV_OBJ_FLAG_HIDDEN);
+
             if (!has_art)
             {
             /* Bottom gradient strip for title legibility */
@@ -1123,14 +1380,6 @@ static void item_scan_add(lv_obj_t *scroller, item_strings_callback_t *item_cb)
             lv_obj_set_style_pad_all(grad, 0, LV_PART_MAIN);
             lv_obj_clear_flag(grad, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
 
-            /* Title label at bottom */
-            lv_obj_t *title_lbl = lv_label_create(tile);
-            lv_obj_set_style_text_font(title_lbl, &dash_font_ui_16, LV_PART_MAIN);
-            lv_obj_set_style_text_color(title_lbl, lv_color_white(), LV_PART_MAIN);
-            lv_obj_set_width(title_lbl, DASH_TILE_W - 28);
-            lv_label_set_text(title_lbl, item->title);
-            lv_label_set_long_mode(title_lbl, LV_LABEL_LONG_DOT);
-            lv_obj_align(title_lbl, LV_ALIGN_BOTTOM_LEFT, 14, -12);
             }
         }
 
@@ -1430,6 +1679,13 @@ static void jpeg_clear_timer(lv_timer_t *t)
 /* ============================================================
  *  Public API
  * ============================================================ */
+void dash_scroller_apply_view(void)
+{
+    if (dash_settings.library_view > DASH_VIEW_LIST)
+        dash_settings.library_view = DASH_VIEW_RAIL;
+    dash_scroller_set_page();
+}
+
 void dash_scroller_set_page()
 {
     toml_array_t *pages = toml_array_in(dash_search_paths, "pages");
