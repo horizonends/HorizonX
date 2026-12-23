@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2022 Ryzee119
 
 #include "sodiumx.h"
+#include <ctype.h>
 
 
 static int recent_title_exists_cb(void *param, int argc, char **argv, char **azColName)
@@ -9,15 +10,6 @@ static int recent_title_exists_cb(void *param, int argc, char **argv, char **azC
     (void)argc; (void)argv; (void)azColName;
     int *db_id = param;
     *db_id = atoi(argv[0]);
-    return 0;
-}
-
-static int recent_title_get_last_id_cb(void *param, int argc, char **argv, char **azColName)
-{
-    (void)argc; (void)argv; (void)azColName;
-    int *db_id_max = param;
-    if (argv[0] != NULL)
-        *db_id_max = atoi(argv[0]);
     return 0;
 }
 
@@ -162,17 +154,7 @@ void dash_launcher_go(const char *selected_path)
     else
     {
         // Otherwise add it to a page called "Recent" with current LAUNCH_DATETIME
-        const char *query = "SELECT MAX(" SQL_TITLE_DB_ID ") FROM " SQL_TITLES_NAME
-                            " WHERE " SQL_TITLE_PAGE " = \"__RECENT__\"";
-        int db_id_max = 10000;
-        db_command_with_callback(query, recent_title_get_last_id_cb, &db_id_max);
-        db_id_max++;
-        db_id_max = LV_MAX(10000, db_id_max);
-
-        char item_index_str[8];
-        lv_snprintf(item_index_str, sizeof(item_index_str), "%d", db_id_max);
         db_insert(SQL_TITLE_INSERT, SQL_TITLE_INSERT_CNT, SQL_TITLE_INSERT_FORMAT,
-            item_index_str,
             launch_params->title_id,
             launch_params->title,
             launch_params->selected_path,

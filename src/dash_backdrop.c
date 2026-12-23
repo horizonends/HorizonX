@@ -218,7 +218,7 @@ static bool use_slot_a = true;
 static lv_obj_t *backdrop_color;   /* Solid color wash fallback */
 static lv_obj_t *backdrop_overlay;
 static lv_obj_t *backdrop_parent;
-static uint32_t backdrop_seq;      /* Sequence counter to discard stale decodes */
+static SDL_atomic_t backdrop_seq;      /* Sequence counter to discard stale decodes */
 
 /* ── JPEG decode callback — called on decoder thread completion ── */
 typedef struct {
@@ -239,7 +239,7 @@ static void backdrop_decode_cb(void *img, void *mem, int w, int h, void *user_da
     }
 
     /* Discard if a newer request has been made since this was queued */
-    if (req_seq != backdrop_seq)
+    if (req_seq != (uint32_t)SDL_AtomicGet(&backdrop_seq))
     {
         free(mem);
         return;
@@ -255,14 +255,15 @@ static void backdrop_decode_cb(void *img, void *mem, int w, int h, void *user_da
                     blur_ms, w, h, BLUR_PASSES);
     }
 
-    /* Re-check sequence after blur — another scroll may have happened */
-    if (req_seq != backdrop_seq)
+    /* Check again while holding the UI lock. A new selection or an empty
+     * search may have replaced this request during the blur. */
+    lvgl_getlock();
+    if (req_seq != (uint32_t)SDL_AtomicGet(&backdrop_seq))
     {
         free(mem);
+        lvgl_removelock();
         return;
     }
-
-    lvgl_getlock();
 
     /* Free previous image if any */
     if (slot->mem)
@@ -369,13 +370,12 @@ static char current_backdrop_path[DASH_MAX_PATH];
 
 void dash_backdrop_update(const char *thumb_path)
 {
-    if (!dash_settings.backdrop_blur) return;
-
     /* No art path — fade out images, let the color wash show */
-    if (!thumb_path || strlen(thumb_path) == 0)
+    if (!dash_settings.backdrop_blur || !thumb_path || !*thumb_path)
     {
         if (current_backdrop_path[0] != '\0')
         {
+            SDL_AtomicAdd(&backdrop_seq, 1);
             dash_anim_opa(slot_a.canvas, lv_obj_get_style_opa(slot_a.canvas, LV_PART_MAIN), 0, 600);
             dash_anim_opa(slot_b.canvas, lv_obj_get_style_opa(slot_b.canvas, LV_PART_MAIN), 0, 600);
             current_backdrop_path[0] = '\0';
@@ -415,11 +415,16 @@ void dash_backdrop_update(const char *thumb_path)
     dash_anim_opa(old_slot->canvas, lv_obj_get_style_opa(old_slot->canvas, LV_PART_MAIN), 0, 600);
 
     /* Increment sequence — any in-flight decodes with older seq will be discarded */
-    backdrop_seq++;
+    SDL_AtomicAdd(&backdrop_seq, 1);
 
     /* Queue async JPEG decode with sequence context */
     backdrop_decode_ctx_t *ctx = malloc(sizeof(backdrop_decode_ctx_t));
-    ctx->slot = new_slot;
-    ctx->seq = backdrop_seq;
-    jpeg_decoder_queue(img_path, backdrop_decode_cb, ctx);
+    if (ctx)
+    {
+        ctx->slot = new_slot;
+        ctx->seq = (uint32_t)SDL_AtomicGet(&backdrop_seq);
+        if (jpeg_decoder_queue(img_path, backdrop_decode_cb, ctx)) return;
+        free(ctx);
+    }
+    current_backdrop_path[0] = '\0';
 }

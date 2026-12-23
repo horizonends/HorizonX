@@ -5,10 +5,15 @@
 #include "sodiumx.h"
 #include "dash_fileops.h"
 
+#include <stdlib.h>
+#include <stdio.h>
 #ifdef NXDK
 #include <windows.h>
+#include <winerror.h>
 #include <xboxkrnl/xboxkrnl.h>
-#else
+#elif !defined(_WIN32)
+#include <errno.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -154,11 +159,10 @@ bool dash_fs_parent(const char *path, char *out, size_t out_len)
 
     if (path == NULL || out == NULL || out_len == 0)
         return false;
-    if (dash_fs_is_root(path))
+    if (dash_fs_is_root(path) || strlen(path) >= sizeof(tmp))
         return false;
 
-    strncpy(tmp, path, sizeof(tmp) - 1);
-    tmp[sizeof(tmp) - 1] = '\0';
+    strcpy(tmp, path);
     path_norm_slash(tmp);
     path_trim_slash(tmp);
 
@@ -265,11 +269,18 @@ static char partition_drive(int partition)
     case 5: return 'Z';
     case 6: return 'F';
     case 7: return 'G';
+    case 8: return 'R';
+    case 9: return 'S';
+    case 10: return 'V';
+    case 11: return 'W';
+    case 12: return 'A';
+    case 13: return 'B';
+    case 14: return 'P';
     default: return '\0';
     }
 }
 
-static bool running_dashboard_path(char *out, size_t out_len)
+bool dash_fs_running_path(char *out, size_t out_len)
 {
     char raw[DASH_MAX_PATH];
     USHORT len;
@@ -287,32 +298,40 @@ static bool running_dashboard_path(char *out, size_t out_len)
 
     len = XeImageFileName->Length;
     if (len >= sizeof(raw))
-        len = sizeof(raw) - 1;
+        return false;
     memcpy(raw, XeImageFileName->Buffer, len);
     raw[len] = '\0';
     path_norm_slash(raw);
 
-    if (strchr(raw, ':') != NULL)
+    rest = !strncmp(raw, "\\??\\", 4) ? raw + 4 : raw;
+    if (rest[0] && rest[1] == ':' && rest[2] == '\\')
     {
-        if (strlen(raw) + 1 > out_len)
+        if (strlen(rest) + 1 > out_len)
             return false;
-        strcpy(out, raw);
+        strcpy(out, rest);
         return true;
     }
 
-    if (strncmp(raw, prefix, strlen(prefix)) != 0)
+    if (!SDL_strncasecmp(raw, "\\Device\\CdRom0\\", 15))
+    {
+        if (strlen(raw + 15) + 4 > out_len) return false;
+        strcpy(out, "D:\\");
+        strcat(out, raw + 15);
+        return true;
+    }
+    if (SDL_strncasecmp(raw, prefix, strlen(prefix)) != 0)
         return false;
     rest = raw + strlen(prefix);
     while (*rest >= '0' && *rest <= '9')
     {
+        if (partition > 1) return false;
         partition = partition * 10 + (*rest - '0');
         rest++;
     }
     drive = partition_drive(partition);
-    if (drive == '\0')
+    if (drive == '\0' || *rest != '\\' || !rest[1])
         return false;
-    if (*rest == '\\')
-        rest++;
+    rest++;
     if (strlen(rest) + 4 > out_len)
         return false;
     out[0] = drive;
@@ -321,14 +340,21 @@ static bool running_dashboard_path(char *out, size_t out_len)
     strcpy(out + 3, rest);
     return true;
 }
+#elif defined(_WIN32)
+bool dash_fs_running_path(char *out, size_t out_len)
+{
+    if (!out || out_len < 2) return false;
+    DWORD n = GetModuleFileNameA(NULL, out, (DWORD)out_len);
+    return n && n < out_len;
+}
 #else
-static bool running_dashboard_path(char *out, size_t out_len)
+bool dash_fs_running_path(char *out, size_t out_len)
 {
     ssize_t n;
     if (out == NULL || out_len < 2)
         return false;
     n = readlink("/proc/self/exe", out, out_len - 1);
-    if (n <= 0)
+    if (n <= 0 || (size_t)n == out_len - 1)
         return false;
     out[n] = '\0';
     path_norm_slash(out);
@@ -336,205 +362,360 @@ static bool running_dashboard_path(char *out, size_t out_len)
 }
 #endif
 
-int dash_fs_protect_level(const char *path)
+/* Compare mounted device paths, so Q: and the physical partition cannot
+ * name the same source or dashboard through two different drive letters. */
+#define RESOLVED_PATH_LEN (DASH_MAX_PATH * 2)
+static bool resolve_path(const char *path, char *out)
 {
-    char running[DASH_MAX_PATH];
-    char running_dir[DASH_MAX_PATH];
+    if (!path || !*path || strlen(path) >= DASH_MAX_PATH)
+        return false;
 #ifdef NXDK
-    const char *config_dir = "E:\\UDATA\\SodiumX";
-#endif
-
-    if (path == NULL || path[0] == '\0')
-        return DASH_FS_OK;
-
-    if (running_dashboard_path(running, sizeof(running)))
+    if (!path[0] || path[1] != ':' ||
+        (path[2] && path[2] != '\\' && path[2] != '/'))
+        return false;
+    /* Only compare unambiguous absolute names. Do not allow a dot
+     * component or a repeated separator to hide a protected ancestor. */
+    for (const char *part = path + 2; *part; )
     {
-        if (path_equal(path, running))
-            return DASH_FS_BLOCK;
-        if (dash_fs_parent(running, running_dir, sizeof(running_dir)))
+        ++part;
+        size_t len = strcspn(part, "\\/");
+        if ((!len && *part) || (len == 1 && part[0] == '.') ||
+            (len == 2 && part[0] == '.' && part[1] == '.'))
+            return false;
+        part += len;
+    }
+    char link[] = "\\??\\X:";
+    link[4] = path[0];
+    ANSI_STRING name;
+    RtlInitAnsiString(&name, link);
+    OBJECT_ATTRIBUTES attr;
+    InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    HANDLE h;
+    if (!NT_SUCCESS(NtOpenSymbolicLinkObject(&h, &attr)))
+        return false;
+    OBJECT_STRING target = { .Length = 0, .MaximumLength = DASH_MAX_PATH - 1, .Buffer = out };
+    NTSTATUS status = NtQuerySymbolicLinkObject(h, &target, NULL);
+    NtClose(h);
+    if (!NT_SUCCESS(status) || target.Length == 0 || target.Length >= DASH_MAX_PATH)
+        return false;
+    out[target.Length] = '\0';
+    path_trim_slash(out);
+    strcat(out, path + 2);
+#elif defined(_WIN32)
+    DWORD n = GetFullPathNameA(path, RESOLVED_PATH_LEN, out, NULL);
+    if (!n || n >= RESOLVED_PATH_LEN) return false;
+#else
+    char native[DASH_MAX_PATH];
+    strcpy(native, path);
+    for (char *p = native; *p; ++p)
+        if (*p == '\\') *p = '/';
+    const char *leaf = NULL;
+    char *resolved = realpath(native, NULL);
+    if (!resolved && errno == ENOENT)
+    {
+        char *slash = strrchr(native, '/');
+        leaf = slash ? slash + 1 : native;
+        if (slash) *slash = '\0';
+        resolved = realpath(slash ? (native[0] ? native : "/") : ".", NULL);
+    }
+    if (!resolved) return false;
+    bool ok = strlen(resolved) + (leaf ? strlen(leaf) + 1 : 0) < RESOLVED_PATH_LEN;
+    if (ok)
+    {
+        strcpy(out, resolved);
+        if (leaf)
         {
-            if (path_equal(path, running_dir) || path_is_prefix(path, running))
-                return DASH_FS_BLOCK;
-        }
-        else if (path_is_prefix(path, running))
-        {
-            return DASH_FS_BLOCK;
+            if (strcmp(resolved, "/")) strcat(out, "/");
+            strcat(out, leaf);
         }
     }
+    free(resolved);
+    if (!ok) return false;
+#endif
+    path_norm_slash(out);
+    path_trim_slash(out);
+    return out[0] != '\0';
+}
 
+bool dash_fs_disjoint(const char *src, const char *dst)
+{
+    char a[RESOLVED_PATH_LEN], b[RESOLVED_PATH_LEN];
+    return resolve_path(src, a) && resolve_path(dst, b) &&
+           !path_is_prefix(a, b) && !path_is_prefix(b, a);
+}
+
+int dash_fs_protect_level(const char *path)
+{
+    char running[DASH_MAX_PATH], exe[RESOLVED_PATH_LEN], item[RESOLVED_PATH_LEN];
+    if (dash_fs_is_root(path) || dash_fs_is_drive_root(path) ||
+        !dash_fs_running_path(running, sizeof(running)) ||
+        !resolve_path(running, exe) || !resolve_path(path, item) ||
+        path_is_prefix(item, exe))
+        return DASH_FS_BLOCK;
 #ifdef NXDK
-    if (path_equal(path, config_dir) || path_is_prefix(config_dir, path) || path_is_prefix(path, config_dir))
+    char config[RESOLVED_PATH_LEN];
+    if (resolve_path("E:\\UDATA\\SodiumX", config) &&
+        (path_is_prefix(config, item) || path_is_prefix(item, config)))
         return DASH_FS_WARN;
 #else
-    if (path_equal(path, "sodiumx.db") || path_equal(path, "sodiumx.toml") ||
-        path_equal(dash_fs_basename(path), "sodiumx.db") ||
-        path_equal(dash_fs_basename(path), "sodiumx.toml"))
+    if (path_equal(dash_fs_basename(item), "sodiumx.db") ||
+        path_equal(dash_fs_basename(item), "sodiumx.toml"))
         return DASH_FS_WARN;
 #endif
     return DASH_FS_OK;
 }
 
-typedef struct fs_name
+/* Capture exactly the tree the user asked to transfer. Never re-enumerate
+ * the source for deletion after copying, since FTP can add files meanwhile. */
+typedef struct {
+    uint64_t size;
+    uint64_t modified;
+    uint64_t identity;
+    bool directory;
+} file_stamp_t;
+
+typedef struct fs_entry {
+    struct fs_entry *next;
+    struct fs_entry *children;
+    file_stamp_t stamp;
+    char name[];
+} fs_entry_t;
+
+static bool read_stamp(const char *path, file_stamp_t *stamp)
 {
-    char name[DASH_MAX_PATH];
-    int is_dir;
-    struct fs_name *next;
-} fs_name_t;
-
-static fs_name_t *list_names(const char *dir)
-{
-    WIN32_FIND_DATA findData;
-    HANDLE hFind;
-    char search[DASH_MAX_PATH];
-    fs_name_t *head = NULL;
-    fs_name_t *tail = NULL;
-
-    if (!dash_fs_join(search, sizeof(search), dir, "*"))
-        return NULL;
-
-    hFind = FindFirstFileA(search, &findData);
-    if (hFind == INVALID_HANDLE_VALUE)
-        return NULL;
-
-    do
-    {
-        fs_name_t *node;
-        if (strcmp(findData.cFileName, ".") == 0 || strcmp(findData.cFileName, "..") == 0)
-            continue;
-        node = lv_mem_alloc(sizeof(fs_name_t));
-        if (node == NULL)
-            break;
-        strncpy(node->name, findData.cFileName, sizeof(node->name) - 1);
-        node->name[sizeof(node->name) - 1] = '\0';
-        node->is_dir = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
-        node->next = NULL;
-        if (tail)
-            tail->next = node;
-        else
-            head = node;
-        tail = node;
-    } while (FindNextFileA(hFind, &findData) != 0);
-
-    FindClose(hFind);
-    return head;
+#if defined(NXDK) || defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &data)) return false;
+#ifdef FILE_ATTRIBUTE_REPARSE_POINT
+    if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return false;
+#endif
+    stamp->directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    stamp->size = ((uint64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow;
+    stamp->modified = ((uint64_t)data.ftLastWriteTime.dwHighDateTime << 32) | data.ftLastWriteTime.dwLowDateTime;
+    stamp->identity = ((uint64_t)data.ftCreationTime.dwHighDateTime << 32) | data.ftCreationTime.dwLowDateTime;
+#else
+    char native[DASH_MAX_PATH];
+    if (strlen(path) >= sizeof(native)) return false;
+    strcpy(native, path);
+    for (char *p = native; *p; ++p)
+        if (*p == '\\') *p = '/';
+    struct stat st;
+    if (lstat(native, &st) || (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode))) return false;
+    stamp->directory = S_ISDIR(st.st_mode);
+    stamp->size = st.st_size;
+    stamp->identity = st.st_ino;
+#ifdef __APPLE__
+    stamp->modified = (uint64_t)st.st_mtimespec.tv_sec * 1000000000 + st.st_mtimespec.tv_nsec;
+#else
+    stamp->modified = (uint64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
+#endif
+#endif
+    return true;
 }
 
-static void free_names(fs_name_t *head)
+static bool unchanged(const char *path, const file_stamp_t *original)
 {
-    while (head)
+    file_stamp_t now;
+    return read_stamp(path, &now) && now.directory == original->directory &&
+           now.identity == original->identity &&
+           (now.directory || (now.size == original->size && now.modified == original->modified));
+}
+
+static void free_entries(fs_entry_t *list)
+{
+    while (list)
     {
-        fs_name_t *next = head->next;
-        lv_mem_free(head);
-        head = next;
+        fs_entry_t *next = list->next;
+        free_entries(list->children);
+        free(list);
+        list = next;
     }
 }
 
-bool dash_fs_mkdir(const char *path)
+static bool list_names(const char *dir, fs_entry_t **list)
 {
-    if (path == NULL || path[0] == '\0')
-        return false;
-    if (dash_fs_exists(path))
-        return dash_fs_is_dir(path);
-    return CreateDirectoryA(path, NULL) != 0;
+    char search[DASH_MAX_PATH];
+    WIN32_FIND_DATA data;
+    if (!dash_fs_join(search, sizeof(search), dir, "*")) return false;
+    HANDLE find = FindFirstFileA(search, &data);
+    if (find == INVALID_HANDLE_VALUE)
+    {
+#if defined(NXDK) || defined(_WIN32)
+        DWORD error = GetLastError();
+        return (error == ERROR_FILE_NOT_FOUND || error == ERROR_NO_MORE_FILES) && dash_fs_is_dir(dir);
+#else
+        return errno == 0 && dash_fs_is_dir(dir);
+#endif
+    }
+
+    bool complete = false;
+    for (;;)
+    {
+        const char *name = data.cFileName;
+        if (strcmp(name, ".") && strcmp(name, ".."))
+        {
+            if (!*name || strchr(name, '/') || strchr(name, '\\')) break;
+            fs_entry_t *entry = malloc(sizeof(*entry) + strlen(name) + 1);
+            if (!entry) break;
+            strcpy(entry->name, name);
+            entry->children = NULL;
+            entry->next = *list;
+            *list = entry;
+        }
+        if (!FindNextFileA(find, &data))
+        {
+#if defined(NXDK) || defined(_WIN32)
+            complete = GetLastError() == ERROR_NO_MORE_FILES;
+#else
+            complete = errno == 0;
+#endif
+            break;
+        }
+    }
+    return FindClose(find) && complete;
+}
+
+static bool snapshot(const char *path, fs_entry_t *entry)
+{
+    if (!read_stamp(path, &entry->stamp)) return false;
+    if (!entry->stamp.directory) return true;
+    if (!list_names(path, &entry->children)) return false;
+    for (fs_entry_t *it = entry->children; it; it = it->next)
+    {
+        char child[DASH_MAX_PATH];
+        if (!dash_fs_join(child, sizeof(child), path, it->name) || !snapshot(child, it))
+            return false;
+    }
+    return true;
+}
+
+static bool remove_snapshot(const char *path, const fs_entry_t *entry)
+{
+    if (!unchanged(path, &entry->stamp)) return false;
+    if (!entry->stamp.directory) return DeleteFileA(path) != 0;
+    for (const fs_entry_t *it = entry->children; it; it = it->next)
+    {
+        char child[DASH_MAX_PATH];
+        if (!dash_fs_join(child, sizeof(child), path, it->name) || !remove_snapshot(child, it))
+            return false;
+    }
+    /* A new entry keeps its parent directory alive. */
+    return RemoveDirectoryA(path) != 0;
 }
 
 bool dash_fs_delete(const char *path)
 {
-    fs_name_t *names;
-    fs_name_t *it;
-
-    if (path == NULL || path[0] == '\0' || dash_fs_is_root(path) || dash_fs_is_drive_root(path))
-        return false;
-    if (dash_fs_protect_level(path) == DASH_FS_BLOCK)
-        return false;
-    if (!dash_fs_exists(path))
-        return false;
-
-    if (!dash_fs_is_dir(path))
-        return DeleteFileA(path) != 0;
-
-    names = list_names(path);
-    for (it = names; it; it = it->next)
-    {
-        char child[DASH_MAX_PATH];
-        if (!dash_fs_join(child, sizeof(child), path, it->name))
-        {
-            free_names(names);
-            return false;
-        }
-        if (!dash_fs_delete(child))
-        {
-            free_names(names);
-            return false;
-        }
-    }
-    free_names(names);
-    return RemoveDirectoryA(path) != 0;
+    if (dash_fs_protect_level(path) == DASH_FS_BLOCK) return false;
+    fs_entry_t tree = {0};
+    bool ok = snapshot(path, &tree) && remove_snapshot(path, &tree);
+    free_entries(tree.children);
+    return ok;
 }
 
-static bool copy_file(const char *src, const char *dst)
+bool dash_fs_mkdir(const char *path)
 {
-    return CopyFileA(src, dst, FALSE) != 0;
+    return path && *path && (dash_fs_exists(path) ? dash_fs_is_dir(path) : CreateDirectoryA(path, NULL) != 0);
+}
+
+static bool copy_snapshot(const char *src, const char *dst, const fs_entry_t *entry)
+{
+    if (!unchanged(src, &entry->stamp)) return false;
+    if (!entry->stamp.directory)
+    {
+        file_stamp_t written;
+        return CopyFileA(src, dst, TRUE) && read_stamp(dst, &written) &&
+               !written.directory && written.size == entry->stamp.size && unchanged(src, &entry->stamp);
+    }
+    if (!CreateDirectoryA(dst, NULL)) return false;
+    for (const fs_entry_t *it = entry->children; it; it = it->next)
+    {
+        char from[DASH_MAX_PATH], to[DASH_MAX_PATH];
+        if (!dash_fs_join(from, sizeof(from), src, it->name) ||
+            !dash_fs_join(to, sizeof(to), dst, it->name) ||
+            !copy_snapshot(from, to, it)) return false;
+    }
+    return true;
+}
+
+/* Reserve a private sibling directory with an exclusive create. A failed
+ * swap leaves the user's original in "old" if rollback is also impossible. */
+static bool reserve_staging(const char *dst, char *dir, char *staged, char *backup)
+{
+    char parent[DASH_MAX_PATH];
+    if (!dash_fs_parent(dst, parent, sizeof(parent))) return false;
+    for (unsigned n = 0; n < 100; ++n)
+    {
+        char name[18];
+        snprintf(name, sizeof(name), "hx-paste-%u", n);
+        if (!dash_fs_join(dir, DASH_MAX_PATH, parent, name) ||
+            !dash_fs_join(staged, DASH_MAX_PATH, dir, "new") ||
+            !dash_fs_join(backup, DASH_MAX_PATH, dir, "old"))
+            return false;
+        if (!path_equal(dir, dst) && CreateDirectoryA(dir, NULL)) return true;
+    }
+    return false;
+}
+
+dash_transfer_result_t dash_fs_transfer(const char *src, const char *dst, bool move, bool replace,
+                                        char *recovery)
+{
+    char dir[DASH_MAX_PATH], staged[DASH_MAX_PATH], backup[DASH_MAX_PATH];
+    fs_entry_t tree = {0};
+    dash_transfer_result_t result = DASH_TRANSFER_FAILED;
+    recovery[0] = '\0';
+    if (dash_fs_is_root(src) || dash_fs_is_drive_root(src) ||
+        !dash_fs_disjoint(src, dst) || dash_fs_protect_level(dst) == DASH_FS_BLOCK ||
+        (move && dash_fs_protect_level(src) == DASH_FS_BLOCK) ||
+        dash_fs_exists(dst) != replace)
+        return result;
+
+    /* A direct rename needs neither a second copy nor a delete pass. */
+    if (move && !replace
+#ifdef NXDK
+        && src[0] == dst[0]
+#endif
+        && MoveFileA(src, dst)) return DASH_TRANSFER_OK;
+
+    if (!snapshot(src, &tree) || !reserve_staging(dst, dir, staged, backup))
+        goto out;
+    if (!copy_snapshot(src, staged, &tree)) goto cleanup;
+    if (replace && !MoveFileA(dst, backup)) goto cleanup;
+    if (!MoveFileA(staged, dst))
+    {
+        if (replace && !MoveFileA(backup, dst))
+        {
+            strcpy(recovery, backup);
+            result = DASH_TRANSFER_RECOVER;
+            goto out;
+        }
+        goto cleanup;
+    }
+    if (replace && !dash_fs_delete(backup))
+    {
+        strcpy(recovery, backup);
+        result = DASH_TRANSFER_BACKUP;
+        goto out;
+    }
+    result = move && !remove_snapshot(src, &tree) ? DASH_TRANSFER_SOURCE_REMAINS : DASH_TRANSFER_OK;
+cleanup:
+    if (dash_fs_exists(staged))
+        dash_fs_delete(staged);
+    RemoveDirectoryA(dir);
+out:
+    free_entries(tree.children);
+    return result;
 }
 
 bool dash_fs_copy(const char *src, const char *dst)
 {
-    fs_name_t *names;
-    fs_name_t *it;
-
-    if (src == NULL || dst == NULL || src[0] == '\0' || dst[0] == '\0')
-        return false;
-    if (path_equal(src, dst) || path_is_prefix(src, dst))
-        return false;
-    if (!dash_fs_exists(src))
-        return false;
-    if (dash_fs_exists(dst))
-        return false;
-
-    if (!dash_fs_is_dir(src))
-        return copy_file(src, dst);
-
-    if (!dash_fs_mkdir(dst))
-        return false;
-
-    names = list_names(src);
-    for (it = names; it; it = it->next)
-    {
-        char child_src[DASH_MAX_PATH];
-        char child_dst[DASH_MAX_PATH];
-        if (!dash_fs_join(child_src, sizeof(child_src), src, it->name) ||
-            !dash_fs_join(child_dst, sizeof(child_dst), dst, it->name) ||
-            !dash_fs_copy(child_src, child_dst))
-        {
-            free_names(names);
-            return false;
-        }
-    }
-    free_names(names);
-    return true;
+    char recovery[DASH_MAX_PATH];
+    return dash_fs_transfer(src, dst, false, false, recovery) == DASH_TRANSFER_OK;
 }
 
 bool dash_fs_move(const char *src, const char *dst)
 {
-    if (src == NULL || dst == NULL)
-        return false;
-    if (path_equal(src, dst))
-        return true;
-    if (path_is_prefix(src, dst))
-        return false;
-    if (dash_fs_protect_level(src) == DASH_FS_BLOCK)
-        return false;
-    if (!dash_fs_exists(src) || dash_fs_exists(dst))
-        return false;
-
-    if (MoveFileA(src, dst))
-        return true;
-
-    if (!dash_fs_copy(src, dst))
-        return false;
-    if (!dash_fs_delete(src))
-        return false;
-    return true;
+    char recovery[DASH_MAX_PATH];
+    return dash_fs_transfer(src, dst, true, false, recovery) == DASH_TRANSFER_OK;
 }
 
 bool dash_fs_rename(const char *path, const char *new_name, char *out_path, size_t out_len)

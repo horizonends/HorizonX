@@ -229,18 +229,18 @@ static int overlay_menu_snapshot(char *buf, int size)
     if (!ovl_open) return 0;
 
     int pos = 0;
-    pos += snprintf(buf + pos, size - pos, "[menu]\n");
+    pos += dash_snapshot_printf(buf + pos, size - pos, "[menu]\n");
     if (cfg.eyebrow)
-        pos += snprintf(buf + pos, size - pos, "eyebrow=\"%s\"\n", cfg.eyebrow);
-    pos += snprintf(buf + pos, size - pos, "title=\"%s\"\n", cfg.title ? cfg.title : "");
-    pos += snprintf(buf + pos, size - pos, "items=");
+        pos += dash_snapshot_printf(buf + pos, size - pos, "eyebrow=\"%s\"\n", cfg.eyebrow);
+    pos += dash_snapshot_printf(buf + pos, size - pos, "title=\"%s\"\n", cfg.title ? cfg.title : "");
+    pos += dash_snapshot_printf(buf + pos, size - pos, "items=");
     for (int i = 0; i < cfg.item_count && pos < size - 1; i++) {
-        pos += snprintf(buf + pos, size - pos, "%s\"%s\"",
+        pos += dash_snapshot_printf(buf + pos, size - pos, "%s\"%s\"",
                         i > 0 ? ", " : "", cfg.items[i].label);
         if (i == selected)
-            pos += snprintf(buf + pos, size - pos, " [SELECTED]");
+            pos += dash_snapshot_printf(buf + pos, size - pos, " [SELECTED]");
     }
-    pos += snprintf(buf + pos, size - pos, "\n");
+    pos += dash_snapshot_printf(buf + pos, size - pos, "\n");
     return pos;
 }
 
