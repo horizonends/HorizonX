@@ -444,6 +444,66 @@ static void clean_path(char *path)
     }
 }
 
+
+static int disc_image_slice(const char *name)
+{
+    const char *ext;
+    const char *dot;
+    size_t len = strlen(name);
+    int slice = 0;
+
+    if (len < 5)
+        return -1;
+    ext = name + len - 4;
+    if (strcasecmp(ext, ".iso") != 0 && strcasecmp(ext, ".cso") != 0 && strcasecmp(ext, ".cci") != 0)
+        return -1;
+
+    /* Split dumps look like Halo2.1.iso. Slice 0 means an unsplit image. */
+    dot = ext;
+    while (dot > name && dot[-1] >= '0' && dot[-1] <= '9')
+        dot--;
+    if (dot > name && dot[-1] == '.' && dot < ext)
+        slice = atoi(dot);
+    return slice;
+}
+
+/* Find one launchable disc image in a game folder. Split slices count as one title. */
+static bool find_folder_disc_image(const char *folder, char *out, size_t out_len)
+{
+    char search[DASH_MAX_PATH];
+    WIN32_FIND_DATA findData;
+    HANDLE hFind;
+    int best_slice = 9999;
+    int found = 0;
+
+    lv_snprintf(search, sizeof(search), "%s\\*", folder);
+    clean_path(search);
+    hFind = FindFirstFile(search, &findData);
+    if (hFind == INVALID_HANDLE_VALUE)
+        return false;
+
+    out[0] = '\0';
+    do
+    {
+        int slice;
+        if (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            continue;
+        slice = disc_image_slice(findData.cFileName);
+        if (slice < 0)
+            continue;
+        /* Keep an unsplit image, otherwise the lowest split slice. */
+        if (!found || slice < best_slice || (slice == best_slice && strcasecmp(findData.cFileName, strrchr(out, '\\') ? strrchr(out, '\\') + 1 : out) < 0))
+        {
+            lv_snprintf(out, out_len, "%s\\%s", folder, findData.cFileName);
+            clean_path(out);
+            best_slice = slice;
+            found = 1;
+        }
+    } while (FindNextFile(hFind, &findData));
+    FindClose(hFind);
+    return found != 0;
+}
+
 static void parse_folder(const char *page_title, const char *folderPath, const char *filename_to_find)
 {
     // static ok as non-reentrant - minimise stack usage
@@ -494,10 +554,18 @@ static void parse_folder(const char *page_title, const char *folderPath, const c
 
         // Check if the file exists and its not a directory
         DWORD fileAttributes = GetFileAttributes(filePath);
+        int disc_only = 0;
         if (fileAttributes == INVALID_FILE_ATTRIBUTES || (fileAttributes & FILE_ATTRIBUTE_DIRECTORY))
         {
-            dash_printf(LEVEL_TRACE, "[DB]   skip '%s' (no xbe)\n", findData.cFileName);
-            continue;
+            char gameFolder[DASH_MAX_PATH];
+            lv_snprintf(gameFolder, sizeof(gameFolder), "%s\\%s", folderPath, findData.cFileName);
+            clean_path(gameFolder);
+            if (!find_folder_disc_image(gameFolder, filePath, sizeof(filePath)))
+            {
+                dash_printf(LEVEL_TRACE, "[DB]   skip '%s' (no xbe or disc image)\n", findData.cFileName);
+                continue;
+            }
+            disc_only = 1;
         }
         dash_printf(LEVEL_TRACE, "[DB]   FOUND '%s' -> '%s'\n", findData.cFileName, filePath);
 
@@ -517,10 +585,28 @@ static void parse_folder(const char *page_title, const char *folderPath, const c
         lvgl_getlock();
         if (parse_xml(xmlPath, title, title_id, developer, publisher, release_date, &rating, overview) == false)
         {
-            // Check xbe is valid and extract title string
-            db_xbe_parse(filePath, findData.cFileName, title, title_id);
+            if (!disc_only)
+            {
+                // Check xbe is valid and extract title string
+                db_xbe_parse(filePath, findData.cFileName, title, title_id);
+            }
         }
         lvgl_removelock();
+
+        if (title[0] == '\0' && disc_only)
+        {
+            strncpy(title, findData.cFileName, MAX_META_LEN - 1);
+            title[MAX_META_LEN - 1] = '\0';
+        }
+        if (title_id[0] == '\0' && disc_only)
+        {
+            uint32_t hash = 5281;
+            const char *s = filePath;
+            int c;
+            while ((c = *s++))
+                hash = ((hash << 5) + hash) + c;
+            lv_snprintf(title_id, MAX_META_LEN, "%08x", hash);
+        }
 
         if (title[0] == '\0')
             continue;
