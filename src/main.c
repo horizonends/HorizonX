@@ -306,6 +306,7 @@ int main(int argc, char* argv[]) {
         dash_perf_frame_end();
     }
     dash_printf(LEVEL_TRACE, "Quitting dash with quit event %d\n", lv_get_quit());
+    dash_scroller_shutdown();
     dash_backup_abort();
     dash_backup_deinit();
     dash_remote_deinit();

@@ -1,9 +1,8 @@
-#include <pthread.h>
-#include <dirent.h>
-#include <string.h>
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <dirent.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -29,115 +28,58 @@ void LeaveCriticalSection(CRITICAL_SECTION *cs)
 
 static char *convert_path(const char *path)
 {
-    char *_path = malloc(256);
-    strcpy(_path, path);
-    char *end = strstr(_path, "\\*");
-    if (end)
-        *end = '\0';
-    end = strstr(_path, "/*");
-    if (end)
-        *end = '\0';
-    char *backslash;
-    while ((backslash = strchr(_path, '\\')) != NULL)
-    {
-        *backslash = '/';
-    }
-    return _path;
-}
-
-typedef struct
-{
-    DIR* dir;
-    char path[256];
-} DIR_PATH;
-
-void *FindFirstFileA(const char *path, WIN32_FIND_DATA *findData)
-{
-    char *_path = convert_path(path);
-    DIR *dir = opendir(_path);
-
-    if (dir != NULL)
-    {
-        struct dirent *entry = readdir(dir);
-        if (entry != NULL)
-        {
-            strcpy(findData->cFileName, entry->d_name);
-
-            strcat(_path, "/");
-            strcat(_path, entry->d_name);
-            struct stat statbuf;
-            if (stat(_path, &statbuf) == 0)
-            {
-                if (S_ISDIR(statbuf.st_mode))
-                {
-                    findData->dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
-                }
-                else
-                {
-                    findData->dwFileAttributes = 0;
-                }
-            }
-            free(_path);
-            DIR_PATH *dir_path = malloc(sizeof(DIR_PATH));
-            dir_path->dir = dir;
-            strcpy(dir_path->path, path);
-            return dir_path;
-        }
-        else
-        {
-            closedir(dir);
-        }
-    }
-    free(_path);
-    return INVALID_HANDLE_VALUE;
+    char *result = strdup(path);
+    for (char *p = result; p && *p; ++p)
+        if (*p == '\\') *p = '/';
+    return result;
 }
 
 int FindNextFileA(void *hFindFile, WIN32_FIND_DATA *findData)
 {
-    DIR_PATH *dir_path = (DIR_PATH *)hFindFile;
-    DIR *dir = dir_path->dir;
+    DIR *dir = hFindFile;
+    errno = 0;
     struct dirent *entry = readdir(dir);
-    if (entry != NULL)
+    if (!entry) return 0; /* errno distinguishes end-of-list from a failed read. */
+    struct stat st;
+    if (fstatat(dirfd(dir), entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+        return 0;
+    if (strlen(entry->d_name) >= sizeof(findData->cFileName) || strchr(entry->d_name, '\\'))
     {
-        strcpy(findData->cFileName, entry->d_name);
-
-        char *_path = convert_path(dir_path->path);
-        strcat(_path, "/");
-        strcat(_path, entry->d_name);
-        struct stat statbuf;
-        if (stat(_path, &statbuf) == 0)
-        {
-            if (S_ISDIR(statbuf.st_mode))
-            {
-                findData->dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
-            }
-            else
-            {
-                findData->dwFileAttributes = 0;
-            }
-        }
-        free(_path);
-        return 1;
+        errno = EINVAL;
+        return 0;
     }
-
-    return 0;
+    strcpy(findData->cFileName, entry->d_name);
+    findData->dwFileAttributes = S_ISDIR(st.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : 0;
+    return 1;
 }
 
-void FindClose(void *hFindFile)
+void *FindFirstFileA(const char *path, WIN32_FIND_DATA *findData)
 {
-    if (hFindFile != NULL)
-    {
-        DIR_PATH *dir_path = (DIR_PATH *)hFindFile;
-        closedir(dir_path->dir);
-        free(dir_path);
-    }
+    char *name = convert_path(path);
+    if (!name) return INVALID_HANDLE_VALUE;
+    size_t n = strlen(name);
+    if (n >= 2 && !strcmp(name + n - 2, "/*"))
+        name[n - 2] = '\0';
+    DIR *dir = opendir(name);
+    free(name);
+    if (!dir) return INVALID_HANDLE_VALUE;
+    if (FindNextFileA(dir, findData)) return dir;
+    int error = errno;
+    closedir(dir);
+    errno = error;
+    return INVALID_HANDLE_VALUE;
+}
+
+int FindClose(void *hFindFile)
+{
+    return closedir(hFindFile) == 0;
 }
 
 unsigned long GetFileAttributes(const char *path)
 {
     struct stat statbuf;
     char *_path = convert_path(path);
-    if (stat(_path, &statbuf) == 0)
+    if (_path && lstat(_path, &statbuf) == 0)
     {
         free(_path);
         if (S_ISDIR(statbuf.st_mode))
@@ -163,15 +105,11 @@ int CopyFileA(const char *existing, const char *new_path, int fail_if_exists)
     size_t n;
     int ok = 0;
 
-    if (fail_if_exists)
+    if (!src || !dst)
     {
-        struct stat st;
-        if (stat(dst, &st) == 0)
-        {
-            free(src);
-            free(dst);
-            return 0;
-        }
+        free(src);
+        free(dst);
+        return 0;
     }
 
     in = fopen(src, "rb");
@@ -181,7 +119,7 @@ int CopyFileA(const char *existing, const char *new_path, int fail_if_exists)
         free(dst);
         return 0;
     }
-    out = fopen(dst, "wb");
+    out = fopen(dst, fail_if_exists ? "wbx" : "wb");
     if (out == NULL)
     {
         fclose(in);
@@ -202,8 +140,8 @@ int CopyFileA(const char *existing, const char *new_path, int fail_if_exists)
     if (ferror(in))
         ok = 0;
 
-    fclose(in);
-    fclose(out);
+    if (fclose(in) != 0) ok = 0;
+    if (fclose(out) != 0) ok = 0;
     free(src);
     free(dst);
     return ok;
@@ -213,7 +151,17 @@ int MoveFileA(const char *existing, const char *new_path)
 {
     char *src = convert_path(existing);
     char *dst = convert_path(new_path);
-    int rc = rename(src, dst);
+    int rc = -1;
+    if (src && dst)
+    {
+#ifdef __linux__
+        rc = renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE);
+#else
+        struct stat st;
+        if (lstat(dst, &st) != 0 && errno == ENOENT)
+            rc = rename(src, dst);
+#endif
+    }
     free(src);
     free(dst);
     return rc == 0;
@@ -222,7 +170,7 @@ int MoveFileA(const char *existing, const char *new_path)
 int DeleteFileA(const char *path)
 {
     char *p = convert_path(path);
-    int rc = unlink(p);
+    int rc = p ? unlink(p) : -1;
     free(p);
     return rc == 0;
 }
@@ -232,7 +180,7 @@ int CreateDirectoryA(const char *path, void *security)
     char *p = convert_path(path);
     int rc;
     (void)security;
-    rc = mkdir(p, 0755);
+    rc = p ? mkdir(p, 0755) : -1;
     free(p);
     return rc == 0;
 }
@@ -240,7 +188,7 @@ int CreateDirectoryA(const char *path, void *security)
 int RemoveDirectoryA(const char *path)
 {
     char *p = convert_path(path);
-    int rc = rmdir(p);
+    int rc = p ? rmdir(p) : -1;
     free(p);
     return rc == 0;
 }

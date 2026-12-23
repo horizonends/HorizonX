@@ -2,15 +2,15 @@
 // SPDX-FileCopyrightText: 2022 Ryzee119
 
 #include "sodiumx.h"
+#include "dash_fileops.h"
 
 static sqlite3 *db = NULL;
 static SDL_mutex *db_mutex;
-static int item_index;
 
 static const char *no_meta = "No Meta-Data";
 static const char *no_id = "00000000";
 
-static void parse_folder(const char *page_title, const char *folderPath, const char *filename_to_find);
+static void parse_folder(const char *page_title, const char *folderPath);
 static bool parse_xml(const char *xml_path, char *title, char *title_id, char *developer,
                       char *publisher, char *release_date, float *rating, char *overview);
 
@@ -54,7 +54,6 @@ void db_insert(const char *command, int argc, const char *format, ...)
         char *arg = va_arg(args, char *);
         assert(arg != NULL);
         rc = sqlite3_bind_text(stmt, i + 1, arg, -1, SQLITE_STATIC);
-        dash_printf(LEVEL_TRACE, "Bind Text to index %d: \"%s\"\n", i + 1, arg);
         if (rc != SQLITE_OK)
         {
             dash_printf(LEVEL_ERROR, "SQL ERROR: %s\n", sqlite3_errmsg(db));
@@ -241,7 +240,6 @@ bool db_rebuild(toml_table_t *paths)
     int rc;
 
     assert(db);
-    item_index = 0;
     db_rebuild_scanned_items = 0;
 
     // Create the tables if they dont exists
@@ -276,10 +274,12 @@ bool db_rebuild(toml_table_t *paths)
                 continue;
             }
 
-            // Check folder for folders containing "default.xbe"
+            // Scan each title folder for a launcher or disc image.
             dash_printf(LEVEL_TRACE, "[DB] Scanning page='%s' path='%s'\n", name_str.u.s, path_str.u.s);
-            parse_folder(name_str.u.s, path_str.u.s, "default.xbe");
+            parse_folder(name_str.u.s, path_str.u.s);
+            lv_mem_free(path_str.u.s);
         }
+        lv_mem_free(name_str.u.s);
     }
     return true;
 }
@@ -299,15 +299,14 @@ bool db_rebuild_page(toml_table_t *config, const char *page_name)
     dash_printf(LEVEL_TRACE, "[DB] Deleting entries for page '%s'\n", page_name);
     db_command_with_callback(cmd, NULL, NULL);
 
-    /* Create tables if needed */
-    sqlite3_exec(db, SQL_TITLE_CREATE_TABLE, NULL, 0, NULL);
-
     /* Find and scan only the matching page */
     for (int page = 0; page < num_pages; page++)
     {
         toml_datum_t name_str = toml_string_in(toml_table_at(pages, page), "name");
-        if (!name_str.ok || strcmp(name_str.u.s, page_name) != 0)
-            continue;
+        if (!name_str.ok) continue;
+        bool match = !strcmp(name_str.u.s, page_name);
+        lv_mem_free(name_str.u.s);
+        if (!match) continue;
 
         toml_array_t *paths = toml_array_in(toml_table_at(pages, page), "paths");
         int num_paths = (paths) ? toml_array_nelem(paths) : 0;
@@ -319,7 +318,8 @@ bool db_rebuild_page(toml_table_t *config, const char *page_name)
             toml_datum_t path_str = toml_string_at(paths, path);
             if (!path_str.ok) continue;
             dash_printf(LEVEL_TRACE, "[DB] Rescan page='%s' path='%s'\n", page_name, path_str.u.s);
-            parse_folder(page_name, path_str.u.s, "default.xbe");
+            parse_folder(page_name, path_str.u.s);
+            lv_mem_free(path_str.u.s);
         }
         break;
     }
@@ -327,36 +327,22 @@ bool db_rebuild_page(toml_table_t *config, const char *page_name)
     return true;
 }
 
-static bool get_xml_str(char *xml, sxmltok_t *tokens, int num_tokens, char *key, char *buf, int buf_len)
+static bool get_xml_str(const char *xml, const sxmltok_t *tokens, int num_tokens,
+                        const char *key, char *buf, size_t buf_len)
 {
-    char str[32];
-    for (int i = 0; i < num_tokens; i++)
+    if (!buf_len) return false;
+    size_t key_len = strlen(key);
+    for (int i = 0; i + 1 < num_tokens; ++i)
     {
-        if (tokens[i].type == SXML_STARTTAG)
-        {
-            int len = tokens[i].endpos - tokens[i].startpos;
-            str[len] = '\0';
-            strncpy(str, &xml[tokens[i].startpos], len);
-            if (strcmp(str, key) == 0)
-            {
-                if (i + 1 >= num_tokens)
-                {
-                    break;
-                }
-
-                sxmltok_t *t = &tokens[i + 1];
-                int len1 = t->endpos - t->startpos;
-                if (t->type != SXML_CHARACTER)
-                {
-                    break;
-                }
-
-                int capped_len = LV_MIN(buf_len, len1);
-                strncpy(buf, &xml[t->startpos], capped_len);
-                buf[capped_len] = '\0';
-                return true;
-            }
-        }
+        const sxmltok_t *tag = &tokens[i];
+        const sxmltok_t *value = &tokens[i + 1];
+        if (tag->type != SXML_STARTTAG || tag->endpos - tag->startpos != key_len ||
+            memcmp(xml + tag->startpos, key, key_len) || value->type != SXML_CHARACTER)
+            continue;
+        size_t len = LV_MIN(buf_len - 1, value->endpos - value->startpos);
+        memcpy(buf, xml + value->startpos, len);
+        buf[len] = '\0';
+        return true;
     }
     return false;
 }
@@ -366,7 +352,10 @@ static void convert_xml_date_to_iso8601(const char* input, char output[11]) {
     int day, year;
     char month[4];
 
-    sscanf(input, "%d %3s %d", &day, month, &year);
+    output[0] = '\0';
+    if (sscanf(input, "%2d %3s %4d", &day, month, &year) != 3 ||
+        day < 1 || day > 31 || year < 1)
+        return;
 
     static const char* months[] = {
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
@@ -379,7 +368,8 @@ static void convert_xml_date_to_iso8601(const char* input, char output[11]) {
             break;
         }
     }
-    lv_snprintf(output, 11, "%04d-%02d-%02d", year, monthNumber, day);
+    if (monthNumber)
+        snprintf(output, 11, "%04d-%02d-%02d", year, monthNumber, day);
 }
 
 static bool parse_xml(const char *xml_path, char *title, char *title_id, char *developer,
@@ -395,11 +385,19 @@ static bool parse_xml(const char *xml_path, char *title, char *title_id, char *d
         return false;
     }
 
-    fseek(fp, 0L, SEEK_END);
-    size_t sz = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-
-    char *xml_buf = lv_mem_alloc(sz + 1);
+    long length = fseek(fp, 0L, SEEK_END) == 0 ? ftell(fp) : -1;
+    if (length <= 0 || (unsigned long)length > UINT32_MAX || fseek(fp, 0, SEEK_SET))
+    {
+        fclose(fp);
+        return false;
+    }
+    size_t sz = (size_t)length;
+    char *xml_buf = lv_mem_alloc(sz);
+    if (!xml_buf)
+    {
+        fclose(fp);
+        return false;
+    }
     if (fread(xml_buf, 1, sz, fp) != sz)
     {
         lv_mem_free(xml_buf);
@@ -415,7 +413,7 @@ static bool parse_xml(const char *xml_path, char *title, char *title_id, char *d
         lv_mem_free(xml_buf);
         return false;
     }
-    char rating_str[12];
+    char rating_str[12] = {0};
     get_xml_str(xml_buf, tokens, parser.ntokens, "title", title, MAX_META_LEN);
     get_xml_str(xml_buf, tokens, parser.ntokens, "developer", developer, MAX_META_LEN);
     get_xml_str(xml_buf, tokens, parser.ntokens, "publisher", publisher, MAX_META_LEN);
@@ -445,38 +443,16 @@ static void clean_path(char *path)
 }
 
 
-static int disc_image_slice(const char *name)
-{
-    const char *ext;
-    const char *dot;
-    size_t len = strlen(name);
-    int slice = 0;
-
-    if (len < 5)
-        return -1;
-    ext = name + len - 4;
-    if (strcasecmp(ext, ".iso") != 0 && strcasecmp(ext, ".cso") != 0 && strcasecmp(ext, ".cci") != 0)
-        return -1;
-
-    /* Split dumps look like Halo2.1.iso. Slice 0 means an unsplit image. */
-    dot = ext;
-    while (dot > name && dot[-1] >= '0' && dot[-1] <= '9')
-        dot--;
-    if (dot > name && dot[-1] == '.' && dot < ext)
-        slice = atoi(dot);
-    return slice;
-}
-
 /* Find one launchable disc image in a game folder. Split slices count as one title. */
 static bool find_folder_disc_image(const char *folder, char *out, size_t out_len)
 {
     char search[DASH_MAX_PATH];
     WIN32_FIND_DATA findData;
     HANDLE hFind;
-    int best_slice = 9999;
+    int best_slice = 0;
     int found = 0;
 
-    lv_snprintf(search, sizeof(search), "%s\\*", folder);
+    if (!out || !out_len || !dash_fs_join(search, sizeof(search), folder, "*")) return false;
     clean_path(search);
     hFind = FindFirstFile(search, &findData);
     if (hFind == INVALID_HANDLE_VALUE)
@@ -488,13 +464,14 @@ static bool find_folder_disc_image(const char *folder, char *out, size_t out_len
         int slice;
         if (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
             continue;
-        slice = disc_image_slice(findData.cFileName);
+        slice = dash_launcher_image_slice(findData.cFileName);
         if (slice < 0)
             continue;
         /* Keep an unsplit image, otherwise the lowest split slice. */
-        if (!found || slice < best_slice || (slice == best_slice && strcasecmp(findData.cFileName, strrchr(out, '\\') ? strrchr(out, '\\') + 1 : out) < 0))
+        if (!found || slice < best_slice ||
+            (slice == best_slice && strcasecmp(findData.cFileName, dash_fs_basename(out)) < 0))
         {
-            lv_snprintf(out, out_len, "%s\\%s", folder, findData.cFileName);
+            if (!dash_fs_join(out, out_len, folder, findData.cFileName)) continue;
             clean_path(out);
             best_slice = slice;
             found = 1;
@@ -504,7 +481,17 @@ static bool find_folder_disc_image(const char *folder, char *out, size_t out_len
     return found != 0;
 }
 
-static void parse_folder(const char *page_title, const char *folderPath, const char *filename_to_find)
+/* Prefer a launcher XBE. The fallback is one deterministic image per folder. */
+static bool find_launch_file(const char *folder, char *path, size_t capacity, bool *disc_only)
+{
+    if (!dash_fs_join(path, capacity, folder, "default.xbe")) return false;
+    clean_path(path);
+    DWORD attr = GetFileAttributes(path);
+    *disc_only = attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY);
+    return !*disc_only || find_folder_disc_image(folder, path, capacity);
+}
+
+static void parse_folder(const char *page_title, const char *folderPath)
 {
     // static ok as non-reentrant - minimise stack usage
     static char searchPath[DASH_MAX_PATH];
@@ -514,7 +501,7 @@ static void parse_folder(const char *page_title, const char *folderPath, const c
     HANDLE hFind;
 
     // Create a search path
-    lv_snprintf(searchPath, sizeof(searchPath), "%s\\*", folderPath);
+    if (!dash_fs_join(searchPath, sizeof(searchPath), folderPath, "*")) return;
     clean_path(searchPath);
 
     dash_printf(LEVEL_TRACE, "[DB] parse_folder: page='%s' path='%s' search='%s'\n",
@@ -548,31 +535,15 @@ static void parse_folder(const char *page_title, const char *folderPath, const c
         if ((findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
             continue;
 
-        // Build the full path to the specific file we are looking for
-        lv_snprintf(filePath, sizeof(filePath), "%s\\%s\\%s", folderPath, findData.cFileName, filename_to_find);
-        clean_path(filePath);
-
-        // Check if the file exists and its not a directory
-        DWORD fileAttributes = GetFileAttributes(filePath);
-        int disc_only = 0;
-        if (fileAttributes == INVALID_FILE_ATTRIBUTES || (fileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-        {
-            char gameFolder[DASH_MAX_PATH];
-            lv_snprintf(gameFolder, sizeof(gameFolder), "%s\\%s", folderPath, findData.cFileName);
-            clean_path(gameFolder);
-            if (!find_folder_disc_image(gameFolder, filePath, sizeof(filePath)))
-            {
-                dash_printf(LEVEL_TRACE, "[DB]   skip '%s' (no xbe or disc image)\n", findData.cFileName);
-                continue;
-            }
-            disc_only = 1;
-        }
+        char gameFolder[DASH_MAX_PATH];
+        bool disc_only;
+        if (!dash_fs_join(gameFolder, sizeof(gameFolder), folderPath, findData.cFileName) ||
+            !find_launch_file(gameFolder, filePath, sizeof(filePath), &disc_only))
+            continue;
         dash_printf(LEVEL_TRACE, "[DB]   FOUND '%s' -> '%s'\n", findData.cFileName, filePath);
 
-        // Check if an xml meta-data file is present by first building the path to it then parsing it
-        lv_snprintf(xmlPath, sizeof(xmlPath), "%s\\%s\\_resources\\default.xml",
-                    folderPath, findData.cFileName);
-        clean_path(xmlPath);
+        bool have_xml_path = dash_fs_join(xmlPath, sizeof(xmlPath), gameFolder, "_resources\\default.xml");
+        if (have_xml_path) clean_path(xmlPath);
 
         title[0] = '\0';
         developer[0] = '\0';
@@ -583,30 +554,21 @@ static void parse_folder(const char *page_title, const char *folderPath, const c
         rating = 0.0f;
 
         lvgl_getlock();
-        if (parse_xml(xmlPath, title, title_id, developer, publisher, release_date, &rating, overview) == false)
-        {
-            if (!disc_only)
-            {
-                // Check xbe is valid and extract title string
-                db_xbe_parse(filePath, findData.cFileName, title, title_id);
-            }
-        }
+        bool has_xml = have_xml_path && parse_xml(xmlPath, title, title_id, developer,
+                                                   publisher, release_date, &rating, overview);
+        if (!disc_only && !has_xml)
+            db_xbe_parse(filePath, findData.cFileName, title, title_id);
         lvgl_removelock();
 
-        if (title[0] == '\0' && disc_only)
+        /* Keep supplied metadata. Use the folder name and the browser's
+         * image ID for any missing fields on disc-only entries. */
+        if (disc_only && !title[0])
         {
             strncpy(title, findData.cFileName, MAX_META_LEN - 1);
             title[MAX_META_LEN - 1] = '\0';
         }
-        if (title_id[0] == '\0' && disc_only)
-        {
-            uint32_t hash = 5281;
-            const char *s = filePath;
-            int c;
-            while ((c = *s++))
-                hash = ((hash << 5) + hash) + c;
-            lv_snprintf(title_id, MAX_META_LEN, "%08x", hash);
-        }
+        if (disc_only && !title_id[0])
+            dash_launcher_is_iso(filePath, NULL, title_id);
 
         if (title[0] == '\0')
             continue;
@@ -622,14 +584,11 @@ static void parse_folder(const char *page_title, const char *folderPath, const c
             strcpy(overview, no_meta);
 
         
-        // Insert it into the database
-        char item_index_str[8];
+        // SQLite assigns the INTEGER PRIMARY KEY across all library and Recent rows.
         char rating_str[8];
-        lv_snprintf(item_index_str, sizeof(item_index_str), "%d", item_index++);
         lv_snprintf(rating_str, sizeof(rating_str), "%1.1f", rating);
 
         db_insert(SQL_TITLE_INSERT, SQL_TITLE_INSERT_CNT, SQL_TITLE_INSERT_FORMAT,
-            item_index_str,
             title_id,
             title,
             filePath,
