@@ -12,8 +12,10 @@
 extern "C" {
 #endif
 
+#define DASH_SMB_BUF_SIZE 64
+
 void dash_smb_init(void);
-void dash_smb_save(void);
+bool dash_smb_save(void); /* true if the Network page needs a rescan */
 char *dash_smb_server_buf(void);
 char *dash_smb_share_buf(void);
 char *dash_smb_user_buf(void);

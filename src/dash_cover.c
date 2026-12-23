@@ -23,7 +23,7 @@
 #define COVER_IMAGE_MAX (512 * 1024)
 
 typedef struct {
-    int db_id;
+    uint32_t request;
     char launch_path[DASH_MAX_PATH];
     char title_id[16];
 } cover_job_t;
@@ -34,6 +34,9 @@ static int cover_head;
 static int cover_tail;
 static int cover_count;
 static SDL_mutex *cover_mutex;
+static SDL_Thread *cover_thread;
+static SDL_atomic_t cover_running;
+static SDL_atomic_t downloads_enabled;
 static char failed_ids[64][16];
 static int failed_count;
 static int network_failed;
@@ -310,7 +313,7 @@ static bool download_cover(const cover_job_t *job, char *saved, size_t saved_len
 static int cover_worker(void *param)
 {
     (void)param;
-    for (;;)
+    while (SDL_AtomicGet(&cover_running))
     {
         cover_job_t job;
         char saved[DASH_MAX_PATH];
@@ -331,14 +334,17 @@ static int cover_worker(void *param)
             SDL_Delay(50);
             continue;
         }
-        if (!cover_enabled || network_failed || !network_ready() || already_failed(job.title_id))
+        if (!SDL_AtomicGet(&downloads_enabled) || network_failed || !network_ready() || already_failed(job.title_id))
             continue;
-        if (!download_cover(&job, saved, sizeof(saved)))
+        /* Another page may already have downloaded the same cover. */
+        if (!dash_cover_find_cached(job.launch_path, job.title_id, saved, sizeof(saved)) &&
+            !download_cover(&job, saved, sizeof(saved)))
         {
             mark_failed(job.title_id);
             continue;
         }
-        dash_scroller_apply_thumbnail(job.db_id, saved);
+        if (SDL_AtomicGet(&cover_running) && SDL_AtomicGet(&downloads_enabled))
+            dash_scroller_apply_thumbnail(job.request, saved);
     }
     return 0;
 }
@@ -352,11 +358,27 @@ void dash_cover_init(void)
     db_command_with_callback("SELECT value FROM horizonx_prefs WHERE key = \"cover_download\"",
                              cover_pref_cb, &cover_enabled);
     cover_mutex = SDL_CreateMutex();
-    SDL_CreateThread(cover_worker, "cover_thread", NULL);
+    if (!cover_mutex) return;
+    SDL_AtomicSet(&downloads_enabled, cover_enabled);
+    SDL_AtomicSet(&cover_running, 1);
+    cover_thread = SDL_CreateThread(cover_worker, "cover_thread", NULL);
+    if (!cover_thread) dash_cover_shutdown();
+}
+
+void dash_cover_shutdown(void)
+{
+    SDL_AtomicSet(&cover_running, 0);
+    if (cover_thread) SDL_WaitThread(cover_thread, NULL);
+    cover_thread = NULL;
+    if (cover_mutex) SDL_DestroyMutex(cover_mutex);
+    cover_mutex = NULL;
+    cover_head = cover_tail = cover_count = 0;
+    network_failed = failed_count = 0;
 }
 
 void dash_cover_save(void)
 {
+    SDL_AtomicSet(&downloads_enabled, cover_enabled);
     char cmd[SQL_MAX_COMMAND_LEN];
     lv_snprintf(cmd, sizeof(cmd),
                 "INSERT OR REPLACE INTO horizonx_prefs (key, value) VALUES (\"cover_download\", \"%u\")",
@@ -398,23 +420,21 @@ bool dash_cover_find_cached(const char *launch_path, const char *title_id, char 
     return false;
 }
 
-void dash_cover_request(int db_id, const char *launch_path, const char *title_id)
+void dash_cover_request(uint32_t request, const char *launch_path, const char *title_id)
 {
     char id[16];
 
-    if (!cover_enabled || network_failed || launch_path == NULL || !title_id_ok(title_id))
+    if (!cover_enabled || launch_path == NULL || !title_id_ok(title_id))
         return;
     if (!network_ready() || cover_mutex == NULL)
         return;
     upper_id(id, title_id);
-    if (already_failed(id))
-        return;
 
     SDL_LockMutex(cover_mutex);
     if (cover_count < COVER_QUEUE_MAX)
     {
         cover_job_t *job = &cover_queue[cover_tail];
-        job->db_id = db_id;
+        job->request = request;
         strncpy(job->launch_path, launch_path, sizeof(job->launch_path) - 1);
         job->launch_path[sizeof(job->launch_path) - 1] = '\0';
         strncpy(job->title_id, id, sizeof(job->title_id) - 1);

@@ -16,7 +16,10 @@ static int theme_count = 1; /* Built-in */
 static char selected_name[THEME_NAME_LEN];
 static uint8_t theme_index;
 static bool wallpaper_enabled = false;
+static lv_obj_t *wallpaper_parent;
 static lv_obj_t *wallpaper_img;
+static uintptr_t wallpaper_request;
+static void *wallpaper_job;
 static lv_img_dsc_t wallpaper_dsc;
 static void *wallpaper_mem;
 static char applied_name[THEME_NAME_LEN];
@@ -137,7 +140,7 @@ static bool theme_accent_from_folder(const char *name, lv_color_t *out)
     if (accent.ok)
         ok = parse_accent(accent.u.s, out);
     if (accent.ok)
-        free(accent.u.s);
+        lv_mem_free(accent.u.s);
     toml_free(tbl);
     return ok;
 }
@@ -234,6 +237,7 @@ static void wallpaper_clear_locked(void)
     wallpaper_img = NULL;
     if (wallpaper_mem)
     {
+        lv_img_cache_invalidate_src(&wallpaper_dsc);
         free(wallpaper_mem);
         wallpaper_mem = NULL;
     }
@@ -241,31 +245,35 @@ static void wallpaper_clear_locked(void)
 
 static void wallpaper_done(void *img, void *mem, int w, int h, void *user_data)
 {
-    (void)user_data;
-    if (img == NULL || w <= 0 || h <= 0)
+    lvgl_getlock();
+    bool current = (uintptr_t)user_data == wallpaper_request;
+    if (current) wallpaper_job = NULL;
+    if (!current || !wallpaper_enabled || !wallpaper_parent || !img || w <= 0 || h <= 0)
     {
-        if (mem) free(mem);
+        free(mem);
+        lvgl_removelock();
         return;
     }
-
-    lvgl_getlock();
     wallpaper_clear_locked();
-
     wallpaper_mem = mem;
     lv_memset(&wallpaper_dsc, 0, sizeof(wallpaper_dsc));
-    wallpaper_dsc.header.cf = (LV_COLOR_DEPTH == 16) ? LV_IMG_CF_RGB565 : LV_IMG_CF_RGBA8888;
+    wallpaper_dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+    if (DASH_JPEG_BPP * 8 != LV_COLOR_DEPTH)
+        wallpaper_dsc.header.cf = DASH_JPEG_BPP == 2 ? LV_IMG_CF_RGB565 : LV_IMG_CF_RGBA8888;
     wallpaper_dsc.header.w = w;
     wallpaper_dsc.header.h = h;
-    wallpaper_dsc.data_size = (uint32_t)(w * h * (LV_COLOR_DEPTH == 16 ? 2 : 4));
+    wallpaper_dsc.data_size = (uint32_t)w * h * DASH_JPEG_BPP;
     wallpaper_dsc.data = img;
 
-    wallpaper_img = lv_img_create(lv_scr_act());
+    /* The opaque fill paints first, then this child. All other dashboard
+     * layers remain above it, including the optional cover-art wash. */
+    wallpaper_img = lv_img_create(wallpaper_parent);
     lv_img_set_src(wallpaper_img, &wallpaper_dsc);
-    lv_obj_set_size(wallpaper_img, lv_obj_get_width(lv_scr_act()), lv_obj_get_height(lv_scr_act()));
-    if (w > 0)
-        lv_img_set_zoom(wallpaper_img, (uint16_t)(lv_obj_get_width(lv_scr_act()) * 256 / w));
-    lv_obj_align(wallpaper_img, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_move_background(wallpaper_img);
+    lv_img_set_size_mode(wallpaper_img, LV_IMG_SIZE_MODE_REAL);
+    int zoom_w = (lv_disp_get_hor_res(NULL) * 256 + w - 1) / w;
+    int zoom_h = (lv_disp_get_ver_res(NULL) * 256 + h - 1) / h;
+    lv_img_set_zoom(wallpaper_img, LV_MIN(UINT16_MAX, LV_MAX(zoom_w, zoom_h)));
+    lv_obj_center(wallpaper_img);
     lv_obj_clear_flag(wallpaper_img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     lvgl_removelock();
 }
@@ -276,26 +284,18 @@ static bool file_exists(const char *path)
     return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-void dash_theme_hide_wallpaper(void)
-{
-    /* UI callers already run on the LVGL thread. The decoder callback
-     * takes the lock itself before touching wallpaper objects. */
-    wallpaper_clear_locked();
-}
-
-void dash_theme_show_wallpaper(void)
+static void refresh_wallpaper(void)
 {
     char path[DASH_MAX_PATH];
     char dir[DASH_MAX_PATH];
-
-    if (wallpaper_img && !lv_obj_is_valid(wallpaper_img))
-        wallpaper_img = NULL;
-
-    if (!wallpaper_enabled)
+    ++wallpaper_request;
+    if (wallpaper_job)
     {
-        dash_theme_hide_wallpaper();
-        return;
+        jpeg_decoder_abort(wallpaper_job);
+        wallpaper_job = NULL;
     }
+    wallpaper_clear_locked();
+    if (!wallpaper_enabled || !wallpaper_parent) return;
 
     /* Prefer wallpaper.jpg beside the selected theme, then the data folder. */
     if (selected_name[0] && strcmp(selected_name, "Built-in") != 0 && name_ok(selected_name))
@@ -305,16 +305,20 @@ void dash_theme_show_wallpaper(void)
                     dir, DASH_PATH_SEPARATOR, selected_name, DASH_PATH_SEPARATOR);
         if (file_exists(path))
         {
-            jpeg_decoder_queue(path, wallpaper_done, NULL);
+            wallpaper_job = jpeg_decoder_queue(path, wallpaper_done, (void *)wallpaper_request);
             return;
         }
     }
 
     join_path(path, sizeof(path), data_root(), "wallpaper.jpg");
     if (file_exists(path))
-        jpeg_decoder_queue(path, wallpaper_done, NULL);
-    else
-        dash_theme_hide_wallpaper();
+        wallpaper_job = jpeg_decoder_queue(path, wallpaper_done, (void *)wallpaper_request);
+}
+
+void dash_theme_attach(lv_obj_t *background)
+{
+    wallpaper_parent = background;
+    refresh_wallpaper();
 }
 
 int dash_theme_count(void)
@@ -333,8 +337,7 @@ const char *dash_theme_label(int index)
 
 int dash_theme_selected(void)
 {
-    theme_index = (uint8_t)index_for_name(selected_name);
-    return theme_index;
+    return index_for_name(selected_name);
 }
 
 void dash_theme_select(int index)
@@ -348,7 +351,6 @@ void dash_theme_select(int index)
 
 uint8_t *dash_theme_index_ptr(void)
 {
-    theme_index = (uint8_t)dash_theme_selected();
     return &theme_index;
 }
 
@@ -376,12 +378,10 @@ void dash_theme_apply(void)
 
     if (theme_changed)
     {
-        /* Styles are bound at dashboard create time, so rebuild the UI. */
-        lv_obj_clean(lv_scr_act());
-        wallpaper_img = NULL;
-        dash_create();
-        return;
+        lv_color_t fallback = dash_accent_from_enum(
+            dash_settings.accent_index < ACCENT_MAX ? dash_settings.accent_index : ACCENT_GREEN);
+        dash_refresh_accent(dash_theme_accent(fallback));
     }
-    if (wallpaper_changed)
-        dash_theme_show_wallpaper();
+    if (theme_changed || wallpaper_changed)
+        refresh_wallpaper();
 }

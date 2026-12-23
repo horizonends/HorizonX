@@ -12,7 +12,8 @@ extern "C" {
 #define JPEG_DECODER_QUEUE_SIZE 64
 #endif
 
-//jpg Decompression compelte cb. Buffer must be freed with free() when complete.
+// One completion per accepted job, also for errors and cancellation (NULL
+// buffers). The receiver must free(mem) for a successful decode.
 typedef void (*jpg_complete_cb_t)(void *img, void *mem, int w, int h, void *user_data);
 
 /**
