@@ -34,6 +34,7 @@ const char *dash_scroller_get_current_title(void);
 void dash_scroller_search_open(void);
 void dash_scroller_search_clear(void);
 bool dash_scroller_search_active(void);
+void dash_scroller_apply_view(void);
 #ifdef __cplusplus
 }
 #endif

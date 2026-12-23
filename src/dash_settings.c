@@ -43,6 +43,7 @@ static void dash_settings_set_v5_defaults(void)
     dash_settings.custom_dns = false;
     lv_memset(dash_settings.dns1, 0, sizeof(dash_settings.dns1));
     lv_memset(dash_settings.dns2, 0, sizeof(dash_settings.dns2));
+    dash_settings.library_view = 0;
     lv_memset(dash_settings._padding, 0, sizeof(dash_settings._padding));
 }
 

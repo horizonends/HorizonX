@@ -86,12 +86,13 @@ static void section_header(lv_obj_t *body, const char *title_text, const char *s
 /* ══════════════════════════════════════════════════════════════════
  *  Toggle row system — reusable for any section with bool toggles
  * ══════════════════════════════════════════════════════════════════ */
-#define MAX_TOGGLE_ROWS 16
+#define MAX_TOGGLE_ROWS 24
 
 typedef enum {
     ROW_TOGGLE,
     ROW_TEXT,
     ROW_ACTION,
+    ROW_CYCLE,
 } setting_row_type_t;
 
 typedef struct {
@@ -109,6 +110,10 @@ typedef struct {
     /* Callbacks */
     void (*on_change)(void);   /* called after toggle or action */
     int keyboard_mode;         /* DASH_KB_MODE_FULL or _NUMERIC for text rows */
+    uint8_t *cycle_value;
+    const char **cycle_labels;
+    int cycle_count;
+    lv_obj_t *cycle_label;
 } setting_row_t;
 
 static setting_row_t toggle_rows[MAX_TOGGLE_ROWS];
@@ -185,6 +190,34 @@ static void create_action_row(lv_obj_t *parent, const char *label_text,
     toggle_rows[toggle_row_count].text_buf = NULL;
     toggle_rows[toggle_row_count].text_label = NULL;
     toggle_rows[toggle_row_count].on_change = action;
+    toggle_row_count++;
+}
+
+static void create_cycle_row(lv_obj_t *parent, const char *label_text,
+                             const char *desc_text, uint8_t *value,
+                             const char **labels, int count, bool first)
+{
+    if (toggle_row_count >= MAX_TOGGLE_ROWS || value == NULL || count <= 0) return;
+
+    lv_obj_t *row = create_setting_row_new(parent, label_text, desc_text, first);
+    lv_obj_t *val = lv_label_create(row);
+    int idx = *value;
+    if (idx < 0 || idx >= count) idx = 0;
+    lv_label_set_text(val, labels[idx]);
+    lv_obj_set_style_text_color(val, EF_FG, LV_PART_MAIN);
+
+    toggle_rows[toggle_row_count].type = ROW_CYCLE;
+    toggle_rows[toggle_row_count].label = label_text;
+    toggle_rows[toggle_row_count].value = NULL;
+    toggle_rows[toggle_row_count].row = row;
+    toggle_rows[toggle_row_count].text_buf = NULL;
+    toggle_rows[toggle_row_count].text_label = NULL;
+    toggle_rows[toggle_row_count].on_change = NULL;
+    toggle_rows[toggle_row_count].keyboard_mode = DASH_KB_MODE_FULL;
+    toggle_rows[toggle_row_count].cycle_value = value;
+    toggle_rows[toggle_row_count].cycle_labels = labels;
+    toggle_rows[toggle_row_count].cycle_count = count;
+    toggle_rows[toggle_row_count].cycle_label = val;
     toggle_row_count++;
 }
 
@@ -298,6 +331,11 @@ static void toggle_current(void)
         dash_keyboard_open(t->text_buf, t->text_buf_size, t->keyboard_mode,
                            kb_done_refresh_text);
     } else if (t->type == ROW_ACTION) {
+        if (t->on_change) t->on_change();
+    } else if (t->type == ROW_CYCLE && t->cycle_value && t->cycle_count > 0) {
+        *t->cycle_value = (uint8_t)((*t->cycle_value + 1) % t->cycle_count);
+        if (t->cycle_label)
+            lv_label_set_text(t->cycle_label, t->cycle_labels[*t->cycle_value]);
         if (t->on_change) t->on_change();
     }
     update_toggle_visuals();
@@ -421,6 +459,11 @@ static void build_display(lv_obj_t *body)
     create_toggle_row(body, "Disable VSync",
         "Unlocks frame rate. May cause tearing.",
         &dash_settings.disable_vsync, false);
+
+    static const char *view_labels[] = { "Rail", "Grid", "List" };
+    create_cycle_row(body, "Library view",
+        "Rail stays the default. Grid and list scan a large library faster.",
+        &dash_settings.library_view, view_labels, 3, false);
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -812,6 +855,7 @@ static void settings_on_close(void)
     net_restore_snapshot();
     dash_settings_apply(false);
     dash_statusbar_refresh();
+    dash_scroller_apply_view();
 }
 
 static const dash_panel_section_t settings_sections[] = {
