@@ -16,6 +16,7 @@ static void dash_rescan_library(void *param);
 static void dash_search_library(void *param);
 static void dash_open_file_manager(void *param);
 static void dash_check_updates(void *param);
+static void dash_random_game(void *param);
 static void dash_launch_msdash(void *param);
 static void dash_launch_dvd(void *param);
 static void dash_open_about(void *param);
@@ -28,6 +29,7 @@ static void dash_shutdown(void *param);
 static overlay_menu_item_t menu_items[] = {
     {"System Information",  LV_SYMBOL_SETTINGS,  dash_system_info,    NULL, NULL},
     {"Search Library",      LV_SYMBOL_EYE_OPEN,  dash_search_library, NULL, NULL},
+    {"Random Game",         LV_SYMBOL_SHUFFLE,   dash_random_game,    NULL, NULL},
     {"File Manager",        LV_SYMBOL_DIRECTORY, dash_open_file_manager, NULL, NULL},
     {"Check for Updates",   LV_SYMBOL_DOWNLOAD,  dash_check_updates,  NULL, NULL},
     {"Rescan Library",      LV_SYMBOL_REFRESH,   dash_rescan_library, NULL, NULL},
@@ -49,16 +51,17 @@ static void mainmenu_apply_language(void)
 {
     menu_items[0].label = dash_tr("menu.system");
     menu_items[1].label = dash_tr("menu.search");
-    menu_items[2].label = dash_tr("menu.files");
-    menu_items[3].label = dash_tr("menu.updates");
-    menu_items[4].label = dash_tr("menu.rescan");
-    menu_items[5].label = dash_tr("menu.msdash");
-    menu_items[6].label = dash_tr("menu.dvd");
-    menu_items[7].label = dash_tr("menu.utilities");
-    menu_items[8].label = dash_tr("menu.settings");
-    menu_items[9].label = dash_tr("menu.about");
-    menu_items[10].label = dash_tr("menu.reboot");
-    menu_items[11].label = dash_tr("menu.shutdown");
+    menu_items[2].label = dash_tr("menu.random");
+    menu_items[3].label = dash_tr("menu.files");
+    menu_items[4].label = dash_tr("menu.updates");
+    menu_items[5].label = dash_tr("menu.rescan");
+    menu_items[6].label = dash_tr("menu.msdash");
+    menu_items[7].label = dash_tr("menu.dvd");
+    menu_items[8].label = dash_tr("menu.utilities");
+    menu_items[9].label = dash_tr("menu.settings");
+    menu_items[10].label = dash_tr("menu.about");
+    menu_items[11].label = dash_tr("menu.reboot");
+    menu_items[12].label = dash_tr("menu.shutdown");
 }
 
 void dash_mainmenu_open(void)
@@ -168,6 +171,13 @@ static void dash_search_library(void *param)
     (void)param;
     dash_overlay_menu_close();
     dash_scroller_search_open();
+}
+
+static void dash_random_game(void *param)
+{
+    (void)param;
+    dash_overlay_menu_close();
+    dash_random_open();
 }
 
 static void dash_open_file_manager(void *param)
