@@ -14,6 +14,8 @@ static lv_indev_t *indev_mouse;
 static lv_indev_t *indev_keypad;
 static lv_obj_t *mouse_cursor;
 static SDL_GameController *pad = NULL;
+static SDL_Joystick *joy = NULL;
+static Uint8 joy_hat = SDL_HAT_CENTERED;
 static int mouse_x, mouse_y;
 static lv_quit_event_t quit_event = LV_QUIT_NONE;
 static bool mouse_event = false;
@@ -66,6 +68,133 @@ static keyboard_map_t lvgl_keyboard_map[] =
 extern keyboard_map_t lvgl_keyboard_map[];
 #endif
 
+
+static uint32_t repeat_key         = 0;  // Key to repeat
+static uint32_t repeat_time_last   = 0;     // Time the key was last pressed
+static uint32_t repeat_time_first  = 0;     // Time the key was first pressed
+static bool     repeat_key_pressed = false; // If the key is currently pressed
+
+static int joystick_axis_or_zero(SDL_Joystick *joystick, int axis)
+{
+    if (joystick == NULL || axis < 0 || axis >= SDL_JoystickNumAxes(joystick))
+    {
+        return 0;
+    }
+    return SDL_JoystickGetAxis(joystick, axis);
+}
+
+static void bind_input_device(int device_index);
+
+static void bind_first_available(void)
+{
+    for (int i = 0; i < SDL_NumJoysticks(); i++)
+    {
+        bind_input_device(i);
+        if (pad != NULL || joy != NULL)
+        {
+            return;
+        }
+    }
+}
+
+static void bind_input_device(int device_index)
+{
+    if (device_index < 0 || device_index >= SDL_NumJoysticks())
+    {
+        return;
+    }
+
+    /* JOYDEVICEADDED can arrive before SDL marks the same pad as a controller. */
+    if (pad == NULL && joy != NULL && SDL_IsGameController(device_index))
+    {
+        SDL_JoystickClose(joy);
+        joy = NULL;
+        joy_hat = SDL_HAT_CENTERED;
+    }
+
+    if (pad != NULL || joy != NULL)
+    {
+        return;
+    }
+
+    if (SDL_IsGameController(device_index))
+    {
+        pad = SDL_GameControllerOpen(device_index);
+        if (pad != NULL)
+        {
+            return;
+        }
+    }
+
+    /* Adapters that enumerate as a joystick still need to drive the menus. */
+    joy = SDL_JoystickOpen(device_index);
+}
+
+static void unbind_instance(SDL_JoystickID instance_id)
+{
+    if (pad != NULL)
+    {
+        SDL_Joystick *opened = SDL_GameControllerGetJoystick(pad);
+        if (opened != NULL && SDL_JoystickInstanceID(opened) == instance_id)
+        {
+            SDL_GameControllerClose(pad);
+            pad = NULL;
+        }
+    }
+    if (joy != NULL && SDL_JoystickInstanceID(joy) == instance_id)
+    {
+        SDL_JoystickClose(joy);
+        joy = NULL;
+        joy_hat = SDL_HAT_CENTERED;
+    }
+}
+
+static uint32_t joystick_button_key(Uint8 button)
+{
+    switch (button)
+    {
+    case 0: return LV_KEY_ENTER;     /* A */
+    case 1: return LV_KEY_ESC;       /* B */
+    case 2: return LV_KEY_BACKSPACE; /* X */
+    case 3: return LV_KEY_HOME;      /* Y */
+    case 4: return LV_KEY_PREV;      /* white / left shoulder */
+    case 5: return LV_KEY_NEXT;      /* black / right shoulder */
+    case 6: return LV_KEY_PREV;      /* Back */
+    case 7: return LV_KEY_NEXT;      /* Start */
+    case 8: return LV_KEY_PREV;      /* left stick click */
+    case 9: return LV_KEY_NEXT;      /* right stick click */
+    default: return 0;
+    }
+}
+
+static void remember_repeat(lv_indev_data_t *data)
+{
+    if (
+        data->state == LV_INDEV_STATE_PRESSED && (
+            data->key == LV_KEY_UP   || data->key == LV_KEY_DOWN ||
+            data->key == LV_KEY_LEFT || data->key == LV_KEY_RIGHT
+        )
+    )
+    {
+        repeat_key  = data->key;
+        repeat_time_last = repeat_time_first = SDL_GetTicks();
+    }
+
+    if (data->state == LV_INDEV_STATE_RELEASED && data->key == repeat_key)
+        repeat_key = 0;
+}
+
+static void emit_key(lv_indev_data_t *data, uint32_t key, bool pressed)
+{
+    if (key == 0)
+    {
+        return;
+    }
+    data->key = key;
+    data->state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    remember_repeat(data);
+}
+
 lv_quit_event_t lv_get_quit(void)
 {
     return quit_event;
@@ -80,7 +209,7 @@ static void mouse_read(lv_indev_drv_t *indev_drv, lv_indev_data_t *data)
 {
     (void) indev_drv;
 
-    if (pad == NULL)
+    if (pad == NULL && joy == NULL)
     {
         return;
     }
@@ -101,8 +230,8 @@ static void mouse_read(lv_indev_drv_t *indev_drv, lv_indev_data_t *data)
     // From gamecontroller
     else
     {
-        int x = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX);
-        int y = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY);
+        int x = pad ? SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX) : joystick_axis_or_zero(joy, 0);
+        int y = pad ? SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY) : joystick_axis_or_zero(joy, 1);
 
         if (SDL_abs(x) > (MOUSE_DEADZONE * 32768) / 100)
         {
@@ -129,11 +258,6 @@ static void mouse_read(lv_indev_drv_t *indev_drv, lv_indev_data_t *data)
 
 #define REPEAT_INITIAL_DELAY            600 // Time before the key starts repeating
 #define REPEAT_DELAY                     10 // Time between key state repeats
-
-static uint32_t repeat_key         = 0;  // Key to repeat
-static uint32_t repeat_time_last   = 0;     // Time the key was last pressed
-static uint32_t repeat_time_first  = 0;     // Time the key was first pressed
-static bool     repeat_key_pressed = false; // If the key is currently pressed
 
 static void keypad_read(lv_indev_drv_t *indev_drv, lv_indev_data_t *data)
 {
@@ -172,23 +296,22 @@ static void keypad_read(lv_indev_drv_t *indev_drv, lv_indev_data_t *data)
             quit_event = LV_SHUTDOWN;
         }
 
-        // Handle controller hotplugging
-        if (e.type == SDL_CONTROLLERDEVICEADDED)
+        // Handle controller hotplugging, including pads that appear after boot.
+        if (e.type == SDL_CONTROLLERDEVICEADDED || e.type == SDL_JOYDEVICEADDED)
         {
-            SDL_GameController *new_pad = SDL_GameControllerOpen(e.cdevice.which);
-            if (pad == NULL)
-            {
-                pad = new_pad;
-            }
+            int device_index = (e.type == SDL_CONTROLLERDEVICEADDED) ? e.cdevice.which : e.jdevice.which;
+            bind_input_device(device_index);
         }
 
         if (e.type == SDL_CONTROLLERDEVICEREMOVED)
         {
-            if (pad == SDL_GameControllerFromInstanceID(e.cdevice.which))
-            {
-                pad = NULL;
-            }
-            SDL_GameControllerClose(SDL_GameControllerFromInstanceID(e.cdevice.which));
+            unbind_instance(e.cdevice.which);
+            bind_first_available();
+        }
+        if (e.type == SDL_JOYDEVICEREMOVED)
+        {
+            unbind_instance(e.jdevice.which);
+            bind_first_available();
         }
 
         // Parse some mouse events while we are here.
@@ -207,6 +330,10 @@ static void keypad_read(lv_indev_drv_t *indev_drv, lv_indev_data_t *data)
         {
             mouse_pressed = (e.type == SDL_CONTROLLERBUTTONDOWN);
         }
+        if (pad == NULL && (e.type == SDL_JOYBUTTONDOWN || e.type == SDL_JOYBUTTONUP) && e.jbutton.button == 8)
+        {
+            mouse_pressed = (e.type == SDL_JOYBUTTONDOWN);
+        }
 
         // Handle controller button events
         if (e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_CONTROLLERBUTTONUP)
@@ -221,21 +348,49 @@ static void keypad_read(lv_indev_drv_t *indev_drv, lv_indev_data_t *data)
             data->key = lvgl_gamecontroller_map[e.cbutton.button].lvgl_map;
             data->state = (e.type == SDL_CONTROLLERBUTTONDOWN) ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 
-            // Store the last key pressed for repeat
-            if (
-                data->state == LV_INDEV_STATE_PRESSED && (
-                    data->key == LV_KEY_UP   || data->key == LV_KEY_DOWN ||
-                    data->key == LV_KEY_LEFT || data->key == LV_KEY_RIGHT
-                )
-            )
-            {
-                repeat_key  = data->key;
-                repeat_time_last = repeat_time_first = SDL_GetTicks();
-            }
+            remember_repeat(data);
+        }
 
-            // Clear the repeat key if it was released
-            if (data->state == LV_INDEV_STATE_RELEASED && data->key == repeat_key)
-                repeat_key = 0;
+        // Joystick fallback for devices that are not game controllers.
+        if (pad == NULL && joy != NULL && (e.type == SDL_JOYBUTTONDOWN || e.type == SDL_JOYBUTTONUP))
+        {
+            emit_key(data, joystick_button_key(e.jbutton.button), e.type == SDL_JOYBUTTONDOWN);
+        }
+
+        if (pad == NULL && joy != NULL && e.type == SDL_JOYHATMOTION)
+        {
+            Uint8 hat = e.jhat.value;
+            Uint8 changed = hat ^ joy_hat;
+            if (changed & SDL_HAT_UP)
+                emit_key(data, LV_KEY_UP, hat & SDL_HAT_UP);
+            else if (changed & SDL_HAT_DOWN)
+                emit_key(data, LV_KEY_DOWN, hat & SDL_HAT_DOWN);
+            else if (changed & SDL_HAT_LEFT)
+                emit_key(data, LV_KEY_LEFT, hat & SDL_HAT_LEFT);
+            else if (changed & SDL_HAT_RIGHT)
+                emit_key(data, LV_KEY_RIGHT, hat & SDL_HAT_RIGHT);
+            joy_hat = hat;
+        }
+
+        if (pad == NULL && joy != NULL && e.type == SDL_JOYAXISMOTION && (e.jaxis.axis == 2 || e.jaxis.axis == 5))
+        {
+            static bool left_pressed = 0;
+            static bool right_pressed = 0;
+            bool *pressed = (e.jaxis.axis == 2) ? &left_pressed : &right_pressed;
+            /* Xbox joystick triggers rest near -32768 and rise as they are pressed. */
+            int value = e.jaxis.value;
+            if (value > -24576 && *pressed == 0)
+            {
+                data->key = (e.jaxis.axis == 2) ? 'L' : 'R';
+                data->state = LV_INDEV_STATE_PRESSED;
+                *pressed = 1;
+            }
+            else if (value < -28672 && *pressed == 1)
+            {
+                data->key = (e.jaxis.axis == 2) ? 'L' : 'R';
+                data->state = LV_INDEV_STATE_RELEASED;
+                *pressed = 0;
+            }
         }
 
         if (e.type == SDL_CONTROLLERAXISMOTION && e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT)
@@ -311,11 +466,8 @@ static void keypad_read(lv_indev_drv_t *indev_drv, lv_indev_data_t *data)
 
 void lv_port_indev_init(bool use_mouse_cursor)
 {
-    SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
-    for (int i = 0; i < SDL_NumJoysticks(); i++)
-    {
-        SDL_GameControllerOpen(i);
-    }
+    SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK);
+    bind_first_available();
 
     // Register the gamepad as a keypad
     lv_indev_drv_init(&indev_drv_gamepad);
@@ -342,6 +494,9 @@ void lv_port_indev_get_stick(int *x, int *y)
     if (pad) {
         *x = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX);
         *y = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY);
+    } else if (joy) {
+        *x = joystick_axis_or_zero(joy, 0);
+        *y = joystick_axis_or_zero(joy, 1);
     } else {
         *x = 0;
         *y = 0;
@@ -353,6 +508,9 @@ void lv_port_indev_get_rstick(int *x, int *y)
     if (pad) {
         *x = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
         *y = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY);
+    } else if (joy) {
+        *x = joystick_axis_or_zero(joy, 3);
+        *y = joystick_axis_or_zero(joy, 4);
     } else {
         *x = 0;
         *y = 0;
@@ -364,6 +522,9 @@ void lv_port_indev_get_triggers(int *lt, int *rt)
     if (pad) {
         *lt = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
         *rt = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+    } else if (joy) {
+        *lt = joystick_axis_or_zero(joy, 2);
+        *rt = joystick_axis_or_zero(joy, 5);
     } else {
         *lt = 0;
         *rt = 0;
@@ -372,5 +533,15 @@ void lv_port_indev_get_triggers(int *lt, int *rt)
 
 void lv_port_indev_deinit(void)
 {
-    SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
+    if (pad != NULL)
+    {
+        SDL_GameControllerClose(pad);
+        pad = NULL;
+    }
+    if (joy != NULL)
+    {
+        SDL_JoystickClose(joy);
+        joy = NULL;
+    }
+    SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK);
 }
