@@ -149,22 +149,27 @@ static void unbind_instance(SDL_JoystickID instance_id)
     }
 }
 
+static uint32_t controller_button_key(Uint8 button)
+{
+    /* Both maps end at D-pad Right. Ignore extra buttons on newer pads. */
+    if (button > SDL_CONTROLLER_BUTTON_DPAD_RIGHT) return 0;
+    LV_ASSERT(lvgl_gamecontroller_map[button].sdl_map == button);
+    return lvgl_gamecontroller_map[button].lvgl_map;
+}
+
 static uint32_t joystick_button_key(Uint8 button)
 {
-    switch (button)
-    {
-    case 0: return LV_KEY_ENTER;     /* A */
-    case 1: return LV_KEY_ESC;       /* B */
-    case 2: return LV_KEY_BACKSPACE; /* X */
-    case 3: return LV_KEY_HOME;      /* Y */
-    case 4: return LV_KEY_PREV;      /* white / left shoulder */
-    case 5: return LV_KEY_NEXT;      /* black / right shoulder */
-    case 6: return LV_KEY_PREV;      /* Back */
-    case 7: return LV_KEY_NEXT;      /* Start */
-    case 8: return LV_KEY_PREV;      /* left stick click */
-    case 9: return LV_KEY_NEXT;      /* right stick click */
-    default: return 0;
-    }
+    /* Raw button order from the Xbox SDL driver. Keep dashboard actions
+     * in one place for both mapped controllers and joystick-only adapters. */
+    static const SDL_GameControllerButton buttons[] = {
+        SDL_CONTROLLER_BUTTON_A, SDL_CONTROLLER_BUTTON_B,
+        SDL_CONTROLLER_BUTTON_X, SDL_CONTROLLER_BUTTON_Y,
+        SDL_CONTROLLER_BUTTON_LEFTSHOULDER, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER,
+        SDL_CONTROLLER_BUTTON_BACK, SDL_CONTROLLER_BUTTON_START,
+        SDL_CONTROLLER_BUTTON_LEFTSTICK, SDL_CONTROLLER_BUTTON_RIGHTSTICK
+    };
+    if (button >= sizeof(buttons) / sizeof(buttons[0])) return 0;
+    return controller_button_key(buttons[button]);
 }
 
 static void remember_repeat(lv_indev_data_t *data)
@@ -338,17 +343,7 @@ static void keypad_read(lv_indev_drv_t *indev_drv, lv_indev_data_t *data)
         // Handle controller button events
         if (e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_CONTROLLERBUTTONUP)
         {
-            // If we hit this assert, lvgl_gamecontroller_map isnt right
-            LV_ASSERT(lvgl_gamecontroller_map[e.cbutton.button].sdl_map == e.cbutton.button);
-            data->key = lvgl_gamecontroller_map[e.cbutton.button].lvgl_map;
-            data->state = (e.type == SDL_CONTROLLERBUTTONDOWN) ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
-
-            // If we hit this assert, lvgl_gamecontroller_map isnt right
-            LV_ASSERT(lvgl_gamecontroller_map[e.cbutton.button].sdl_map == e.cbutton.button);
-            data->key = lvgl_gamecontroller_map[e.cbutton.button].lvgl_map;
-            data->state = (e.type == SDL_CONTROLLERBUTTONDOWN) ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
-
-            remember_repeat(data);
+            emit_key(data, controller_button_key(e.cbutton.button), e.type == SDL_CONTROLLERBUTTONDOWN);
         }
 
         // Joystick fallback for devices that are not game controllers.

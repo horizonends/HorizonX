@@ -212,22 +212,10 @@ static void parental_launch_continue(void)
     dash_launcher_go(parental_launch_path);
 }
 
+static void launch_prepared(const char *selected_path, int db_id);
+
 void dash_launcher_go(const char *selected_path)
 {
-    static const char *no_meta = "No Meta-Data";
-    char smb_err[96];
-
-    if (dash_smb_is_cache_path(selected_path) &&
-        !dash_smb_prepare_launch(selected_path, smb_err, sizeof(smb_err)))
-    {
-        lv_obj_t *window = container_open();
-        lv_obj_t *label = lv_label_create(window);
-        lv_label_set_text(label, smb_err[0] ? smb_err : "Could not open the network game.");
-        lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
-        lv_obj_set_width(label, 480);
-        return;
-    }
-
     if (!selected_path || !*selected_path || strlen(selected_path) >= sizeof(((launch_param_t *)0)->selected_path) ||
         strlen(selected_path) >= DASH_MAX_PATH) return;
     if (dash_parental_is_locked(selected_path) && !dash_parental_consume_launch_pass())
@@ -237,6 +225,16 @@ void dash_launcher_go(const char *selected_path)
         dash_parental_challenge(parental_launch_continue);
         return;
     }
+    if (dash_smb_is_cache_path(selected_path))
+        dash_smb_launch(selected_path, -1, launch_prepared);
+    else
+        launch_prepared(selected_path, -1);
+}
+
+static void launch_prepared(const char *selected_path, int unused)
+{
+    (void)unused;
+    static const char *no_meta = "No Meta-Data";
     char cmd[SQL_MAX_COMMAND_LEN];
     char time_str[20];
     launch_param_t *launch_params = lv_mem_alloc(sizeof(launch_param_t));

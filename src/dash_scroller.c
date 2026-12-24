@@ -549,22 +549,37 @@ static bool lookup_launch_path(int id)
 }
 
 static int parental_pending_db = -1;
+static char parental_pending_path[DASH_MAX_PATH];
 
-static void dash_scroller_launch_unlocked(void)
+static void launch_library_title(const char *path, int db_id)
 {
     char cmd[SQL_MAX_COMMAND_LEN];
     char time_str[20];
-    if (!lookup_launch_path(parental_pending_db) || !dash_launcher_is_launchable(dash_launch_path))
-    {
-        parental_pending_db = -1;
+    /* A network rescan can reuse a row ID while a copy is in flight. */
+    if (path != dash_launch_path &&
+        (!lookup_launch_path(db_id) || strcmp(path, dash_launch_path)))
         return;
-    }
     platform_get_iso8601_time(time_str);
-    lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_SET_LAST_LAUNCH_DATETIME, time_str, parental_pending_db);
-    parental_pending_db = -1;
+    lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_SET_LAST_LAUNCH_DATETIME, time_str, db_id);
     db_command_with_callback(cmd, NULL, NULL);
     dash_music_stop();
     lv_set_quit(LV_QUIT_OTHER);
+}
+
+static void launch_authorized(int db_id)
+{
+    if (dash_smb_is_cache_path(dash_launch_path))
+        dash_smb_launch(dash_launch_path, db_id, launch_library_title);
+    else if (dash_launcher_is_launchable(dash_launch_path))
+        launch_library_title(dash_launch_path, db_id);
+}
+
+static void dash_scroller_launch_unlocked(void)
+{
+    int db_id = parental_pending_db;
+    parental_pending_db = -1;
+    if (lookup_launch_path(db_id) && !strcmp(dash_launch_path, parental_pending_path))
+        launch_authorized(db_id);
 }
 
 /* Fetch developer/year for the meta subtitle */
@@ -1079,23 +1094,16 @@ static void item_selection_callback(lv_event_t *event)
         }
         else if (key == LV_KEY_ENTER && selected_index > 0)
         {
-            char cmd[SQL_MAX_COMMAND_LEN];
-            char time_str[20];
-            if (lookup_launch_path(t->db_id) && dash_launcher_is_launchable(dash_launch_path))
+            if (!lookup_launch_path(t->db_id)) return;
+            if (dash_parental_is_locked(dash_launch_path) &&
+                !dash_parental_consume_launch_pass())
             {
-                if (dash_parental_is_locked(dash_launch_path) &&
-                    !dash_parental_consume_launch_pass())
-                {
-                    parental_pending_db = t->db_id;
-                    dash_parental_challenge(dash_scroller_launch_unlocked);
-                    return;
-                }
-                platform_get_iso8601_time(time_str);
-                lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_SET_LAST_LAUNCH_DATETIME, time_str, t->db_id);
-                db_command_with_callback(cmd, NULL, NULL);
-                dash_music_stop();
-                lv_set_quit(LV_QUIT_OTHER);
+                parental_pending_db = t->db_id;
+                strcpy(parental_pending_path, dash_launch_path);
+                dash_parental_challenge(dash_scroller_launch_unlocked);
+                return;
             }
+            launch_authorized(t->db_id);
             return;
         }
         else if (key == LV_KEY_UP)
@@ -1621,6 +1629,7 @@ void dash_scroller_shutdown(void)
     scan_timer = NULL;
     if (scan.thread) SDL_WaitThread(scan.thread, NULL);
     scan.thread = NULL;
+    dash_smb_shutdown();
     discard_scan();
 }
 
@@ -2011,6 +2020,16 @@ int dash_scroller_get_item_count(void)
     if (!rail) return 0;
     int cnt = lv_obj_get_child_cnt(rail);
     return (cnt > 1) ? cnt - 1 : 0; /* subtract null item */
+}
+
+int dash_scroller_get_item_id(int index)
+{
+    if (!parsers[page_current] || parsers[page_current]->loading ||
+        index < 1 || index > dash_scroller_get_item_count())
+        return -1;
+    lv_obj_t *tile = lv_obj_get_child(rail, index);
+    title_t *t = tile ? tile->user_data : NULL;
+    return t ? t->db_id : -1;
 }
 
 const char *dash_scroller_get_focused_title(void)
