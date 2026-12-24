@@ -149,15 +149,7 @@ static void rescan_page_cb(void *param)
 static void rescan_all_cb(void *param)
 {
     (void)param;
-    int cnt = dash_scroller_get_page_count();
-    for (int i = 0; i < cnt; i++)
-    {
-        const char *name = dash_scroller_get_title(i);
-        if (name && strcmp(name, "Recent") != 0)
-        {
-            dash_scroller_rescan_page(name);
-        }
-    }
+    dash_scroller_rescan_all();
 }
 
 static void dash_rescan_library(void *param)
@@ -178,7 +170,7 @@ static void dash_rescan_library(void *param)
     for (int i = 0; i < page_cnt; i++)
     {
         const char *name = dash_scroller_get_title(i);
-        if (!name || strcmp(name, "Recent") == 0) continue;
+        if (!name || strcmp(name, "Recent") == 0 || strcmp(name, "Favorites") == 0) continue;
         items[item_cnt].str = name;
         items[item_cnt].cb = rescan_page_cb;
         items[item_cnt].callback_param = (void *)name;
@@ -196,7 +188,8 @@ static void dash_clear_recent(void *param)
     dash_settings_apply(false);
     static const char *cmd = "DELETE FROM " SQL_TITLES_NAME " WHERE page = \"__RECENT__\"";
     db_command_with_callback(cmd, NULL, NULL);
-    dash_scroller_clear_page("Recent");
+    dash_scroller_reload_page("Recent");
+    dash_scroller_reload_page("Favorites");
 }
 
 static void dash_open_about(void *param)

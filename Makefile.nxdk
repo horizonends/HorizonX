@@ -45,6 +45,7 @@ SRCS += \
     $(CURDIR)/src/dash_perf.c \
     $(CURDIR)/src/dash_backdrop.c \
     $(CURDIR)/src/dash_prerender.c \
+    $(CURDIR)/src/dash_favorites.c \
     $(CURDIR)/src/img_sodiumx_glyph.c \
     $(CURDIR)/src/img_sodiumx_wordmark.c \
     $(CURDIR)/src/img_start_menu_pill.c \

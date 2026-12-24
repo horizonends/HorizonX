@@ -103,10 +103,16 @@ static bool check_path_toml(char *err_msg, int err_msg_len)
     return true;
 }
 
+bool dash_focus_in_menu(void)
+{
+    return focus_stack_index > 0;
+}
+
 void dash_focus_set_final(lv_obj_t *focus)
 {
     // Make sure the item is in our input group
-    lv_group_add_obj(lv_group_get_default(), focus);
+    if (lv_obj_get_group(focus) != lv_group_get_default())
+        lv_group_add_obj(lv_group_get_default(), focus);
     focus_stack[0] = focus;
 
 }
@@ -300,17 +306,17 @@ static prerender_pill_t tab_pills[PILL_STATE_COUNT];
 
 /* ── Tab bar state ── */
 static lv_obj_t *tab_bar;
-static lv_obj_t *tab_objs[5];
+static lv_obj_t *tab_objs[6];
 /* Sub-objects for 3-slice pills */
-static lv_obj_t *tab_left_caps[5];
-static lv_obj_t *tab_middles[5];    /* canvas for middle section */
-static lv_obj_t *tab_right_caps[5];
-static lv_obj_t *tab_labels[5];
-static void *tab_mid_mem[5];        /* backing buffers for middle canvases */
-static lv_coord_t tab_mid_w[5];     /* middle widths */
+static lv_obj_t *tab_left_caps[6];
+static lv_obj_t *tab_middles[6];    /* canvas for middle section */
+static lv_obj_t *tab_right_caps[6];
+static lv_obj_t *tab_labels[6];
+static void *tab_mid_mem[6];        /* backing buffers for middle canvases */
+static lv_coord_t tab_mid_w[6];     /* middle widths */
 static int current_tab = 0;
-static const char *tab_names[] = {"Recent", "Games", "Apps", "Files", "System"};
-#define TAB_COUNT 5
+static const char *tab_names[] = {"Recent", "Favorites", "Games", "Apps", "Files", "System"};
+#define TAB_COUNT 6
 
 /* Tab navigation mode state */
 static bool tab_nav_active = false;
@@ -526,14 +532,14 @@ void dash_set_tab(int tab_index)
     tab_bar_update();
 
     /* Update hero strip text */
-    const char *eyebrow_texts[] = {"RECENTLY PLAYED", "GAMES", "APPS & HOMEBREW", "BROWSER", "SYSTEM"};
+    const char *eyebrow_texts[] = {"RECENTLY PLAYED", "FAVORITES", "GAMES", "APPS & HOMEBREW", "BROWSER", "SYSTEM"};
     if (hero_eyebrow)
         lv_label_set_text(hero_eyebrow, eyebrow_texts[current_tab]);
 
     /* Update controls bar context */
-    if (current_tab == 3) /* Files */
+    if (current_tab == 4) /* Files */
         dash_controls_bar_set_context("Open", "Back", "Info", "Sort");
-    else if (current_tab == 4) /* System */
+    else if (current_tab == 5) /* System */
         dash_controls_bar_set_context("-", "Back", "Refresh", "Export");
     else
         dash_controls_bar_set_context("Launch", "Back", "Details", "Sort");
@@ -569,10 +575,11 @@ static int page_for_tab(int tab_index)
         if (!title) continue;
         int tab = -1;
         if (strcmp(title, "Recent") == 0)            tab = 0;
-        else if (strcmp(title, "Applications") == 0)  tab = 2;
-        else if (strcmp(title, "Homebrew") == 0)      tab = 2;
-        else if (strcmp(title, "Apps") == 0)          tab = 2;
-        else                                          tab = 1;
+        else if (strcmp(title, "Favorites") == 0)    tab = 1;
+        else if (strcmp(title, "Applications") == 0)  tab = 3;
+        else if (strcmp(title, "Homebrew") == 0)      tab = 3;
+        else if (strcmp(title, "Apps") == 0)          tab = 3;
+        else                                          tab = 2;
         if (tab == tab_index) return i;
     }
     return -1;
@@ -596,7 +603,7 @@ static void tab_nav_activate_tab(int tab_index)
     }
 
     /* Update hero eyebrow */
-    const char *eyebrow_texts[] = {"RECENTLY PLAYED", "GAMES", "APPS & HOMEBREW", "BROWSER", "SYSTEM"};
+    const char *eyebrow_texts[] = {"RECENTLY PLAYED", "FAVORITES", "GAMES", "APPS & HOMEBREW", "BROWSER", "SYSTEM"};
     if (hero_eyebrow)
         lv_label_set_text(hero_eyebrow, eyebrow_texts[current_tab]);
 }
@@ -684,7 +691,10 @@ void dash_tab_bar_exit_nav(bool cancel)
     }
     else
     {
-        /* Same tab — restore focus without resetting selection or re-snapping */
+        /* Previewing another tab may have changed the rail. Restore the exact
+         * originating page, including Homebrew on the shared Apps tab. */
+        if (tab_nav_origin_page != dash_scroller_get_page_current())
+            dash_scroller_set_page_index(tab_nav_origin_page);
         dash_scroller_restore_focus();
         tab_nav_active = false;
         tab_bar_update();
@@ -880,7 +890,7 @@ void dash_create()
     /* Create the scrollers for gameart */
     dash_scroller_init();
 
-    /* dash_scroller_init has threads. Use lvgl locks now */
+    /* Page creation and publication run under the LVGL lock. */
     lvgl_getlock();
     dash_scroller_scan_db();
     dash_scroller_set_page();
@@ -901,14 +911,15 @@ void dash_create()
 
     /* Initial tab — sync with startup page */
     {
-        const char *page_title = dash_scroller_get_title(dash_settings.startup_page_index);
+        const char *page_title = dash_scroller_get_current_title();
         if (page_title)
         {
             if (strcmp(page_title, "Recent") == 0)            dash_set_tab(0);
-            else if (strcmp(page_title, "Applications") == 0) dash_set_tab(2);
-            else if (strcmp(page_title, "Homebrew") == 0)     dash_set_tab(2);
-            else if (strcmp(page_title, "Apps") == 0)         dash_set_tab(2);
-            else                                              dash_set_tab(1);
+            else if (strcmp(page_title, "Favorites") == 0)    dash_set_tab(1);
+            else if (strcmp(page_title, "Applications") == 0) dash_set_tab(3);
+            else if (strcmp(page_title, "Homebrew") == 0)     dash_set_tab(3);
+            else if (strcmp(page_title, "Apps") == 0)         dash_set_tab(3);
+            else                                              dash_set_tab(2);
         }
         else dash_set_tab(0);
     }
