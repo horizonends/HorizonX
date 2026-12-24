@@ -139,11 +139,14 @@ add_executable(SodiumX ${SOURCES} ${BEARSSL_SOURCES})
 target_compile_definitions(SodiumX PRIVATE BR_AES_X86NI=0 BR_SSE2=0 BR_POWER8=0)
 
 target_compile_options(SodiumX PUBLIC -Wall -Wextra)
-target_compile_definitions(SodiumX PUBLIC "-DLVGL_USE_CUSTOM_KEYBOARD_MAP" "-DDASH_FONT_SPACE_GROTESK")
+target_compile_definitions(SodiumX PUBLIC "-DLVGL_USE_CUSTOM_KEYBOARD_MAP" "-DLVGL_USE_CUSTOM_CONTROLLER_MAP" "-DDASH_FONT_SPACE_GROTESK")
 include_directories(src/fonts)
 target_include_directories(SodiumX PUBLIC . libs)
 
 target_link_directories(SodiumX PRIVATE ${SDL2_LIBRARY_DIRS} ${TURBOJPEG_LIBRARY_DIRS} ${LIBJPEG_LIBRARY_DIRS})
 target_link_libraries(SodiumX PRIVATE lvgl sqlite jpg_decoder toml sxml tlsf ${SDL2_LIBRARIES})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(SodiumX PRIVATE m)
+endif()
 
 #target_compile_options(SodiumX PRIVATE -O2)

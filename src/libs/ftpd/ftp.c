@@ -26,143 +26,133 @@
 #include "ftp_file.h"
 #include "lwip/opt.h"
 #include "lwip/api.h"
+#include "lwip/sys.h"
+#include <handleapi.h>
+#include <synchapi.h>
 
 
 // static variables
 static const char *no_conn_allowed = "421 No more connections allowed\r\n";
 static server_stru_t ftp_links[FTP_NBR_CLIENTS];
-static volatile bool ftp_stop_flag = false;
-static struct netconn *ftp_listen_conn = NULL;
+static SRWLOCK ftp_lock = SRWLOCK_INIT;
+static bool ftp_enabled, ftp_running;
 
-// single ftp connection loop
+static bool listening(void)
+{
+	AcquireSRWLockExclusive(&ftp_lock);
+	bool enabled = ftp_enabled;
+	ReleaseSRWLockExclusive(&ftp_lock);
+	return enabled;
+}
+
+static void release_client(server_stru_t *client)
+{
+	netconn_delete(client->ftp_connection);
+	AcquireSRWLockExclusive(&ftp_lock);
+	client->ftp_connection = NULL;
+	ReleaseSRWLockExclusive(&ftp_lock);
+}
+
 static void ftp_task(void *param)
 {
-	// sanity check
-	if (param == NULL)
-		return;
-
-	// parse parameter
-	server_stru_t *ftp = (server_stru_t *)param;
-
-	// save the instance number
+	server_stru_t *ftp = param;
 	ftp->ftp_data.ftp_con_num = ftp->number;
-
-	// feedback
 	FTP_PRINTF("FTP %d connected\r\n", ftp->number);
-
-	// service FTP server
 	ftp_service(ftp->ftp_connection, &ftp->ftp_data);
-
-	// delete the connection.
-	netconn_delete(ftp->ftp_connection);
-
-	// reset the socket to be sure
-	ftp->ftp_connection = NULL;
-
-	// feedback
 	FTP_PRINTF("FTP %d disconnected\r\n", ftp->number);
-
-	// clear handle
-	ftp->task_handle = NULL;
+	release_client(ftp);
 }
 
-static void ftp_start_task(server_stru_t *data, uint8_t index)
+static void start_client(struct netconn *conn)
 {
-	// set number
-	data->number = index;
-
-	// start task with parameter
-	sys_thread_new(data->task_name, ftp_task, data, DEFAULT_THREAD_STACKSIZE, DEFAULT_THREAD_PRIO);
-	FTP_PRINTF("%s started\r\n\n\n", data->task_name);
-}
-
-// ftp server task
-void ftp_server(void)
-{
-	struct netconn *ftp_srv_conn;
-	struct netconn *ftp_client_conn;
-	uint8_t index = 0;
-
-	ftp_stop_flag = false;
-
-	// Create the TCP connection handle
-	ftp_srv_conn = netconn_new(NETCONN_TCP);
-
-	// feedback
-	if (ftp_srv_conn == NULL)
+	server_stru_t *client = NULL;
+	AcquireSRWLockExclusive(&ftp_lock);
+	bool enabled = ftp_enabled;
+	for (uint8_t i = 0; enabled && i < FTP_NBR_CLIENTS; ++i)
 	{
-		// error
-		FTP_PRINTF("Failed to create socket\r\n");
+		if (ftp_links[i].ftp_connection) continue;
+		client = &ftp_links[i];
+		client->number = i;
+		client->ftp_connection = conn;
+		break;
+	}
+	ReleaseSRWLockExclusive(&ftp_lock);
 
-		// go back
+	if (!client)
+	{
+		if (enabled)
+			netconn_write(conn, no_conn_allowed, strlen(no_conn_allowed), NETCONN_COPY);
+		netconn_delete(conn);
 		return;
 	}
+	snprintf(client->task_name, sizeof(client->task_name), "ftp_task_%u", (unsigned)client->number);
+	sys_thread_t thread = sys_thread_new(client->task_name, ftp_task, client,
+	                                     DEFAULT_THREAD_STACKSIZE, DEFAULT_THREAD_PRIO);
+	if (thread)
+		CloseHandle(thread);
+	else
+		release_client(client);
+}
 
-	ftp_listen_conn = ftp_srv_conn;
-
-	// Bind to port 21 (FTP) with default IP address
-	netconn_bind(ftp_srv_conn, NULL, FTP_SERVER_PORT);
-
-	// put the connection into LISTEN state
-	netconn_listen(ftp_srv_conn);
-
-	while (!ftp_stop_flag)
+/* Only this worker ever touches the listening netconn. A nonblocking accept
+ * lets Stop wake it without closing a socket owned by another thread. */
+static bool serve(void)
+{
+	struct netconn *listener = netconn_new(NETCONN_TCP);
+	if (!listener) return false;
+	bool ok = netconn_bind(listener, NULL, FTP_SERVER_PORT) == ERR_OK &&
+	          netconn_listen(listener) == ERR_OK;
+	if (ok) netconn_set_nonblocking(listener, 1);
+	while (ok && listening())
 	{
-		// Wait for incoming connections
-		if (netconn_accept(ftp_srv_conn, &ftp_client_conn) == ERR_OK)
-		{
-			// Look for the first unused connection
-			for (index = 0; index < FTP_NBR_CLIENTS; index++)
-			{
-				if (ftp_links[index].ftp_connection == NULL && ftp_links[index].task_handle == NULL)
-					break;
-			}
-
-			// all connections in use?
-			if (index >= FTP_NBR_CLIENTS)
-			{
-				// tell that no connections are allowed
-				netconn_write(ftp_client_conn, no_conn_allowed, strlen(no_conn_allowed), NETCONN_COPY);
-
-				// delete the connection.
-				netconn_delete(ftp_client_conn);
-
-				// reset the socket to be sure
-				ftp_client_conn = NULL;
-
-				// feedback
-				FTP_PRINTF("FTP connection denied, all connections in use\r\n");
-
-			}
-			// not all connections in use
-			else
-			{
-				// copy client connection
-				ftp_links[index].ftp_connection = ftp_client_conn;
-
-				// zero out client connection
-				ftp_client_conn = NULL;
-
-				snprintf(ftp_links[index].task_name, 12, "ftp_task_%d", index);
-
-				// try and start the FTP task for this connection
-				ftp_start_task(&ftp_links[index], index);
-			}
-		}
+		struct netconn *client;
+		err_t err = netconn_accept(listener, &client);
+		if (err == ERR_OK)
+			start_client(client);
+		else if (err == ERR_CLSD || err == ERR_CONN || err == ERR_ARG)
+			ok = false;
+		else
+			sys_msleep(50); /* idle or temporarily out of connection slots */
 	}
+	netconn_delete(listener);
+	return ok;
+}
 
-	// delete the connection.
-	netconn_delete(ftp_srv_conn);
-	ftp_listen_conn = NULL;
+static void ftp_server(void *unused)
+{
+	(void)unused;
+	for (;;)
+	{
+		bool ok = !listening() || serve();
+		AcquireSRWLockExclusive(&ftp_lock);
+		/* A new Start may have arrived while the old listener was closing. */
+		if (!ok || !ftp_enabled)
+		{
+			ftp_running = false;
+			ReleaseSRWLockExclusive(&ftp_lock);
+			return;
+		}
+		ReleaseSRWLockExclusive(&ftp_lock);
+	}
+}
+
+void ftp_server_start(void)
+{
+	AcquireSRWLockExclusive(&ftp_lock);
+	ftp_enabled = true;
+	if (!ftp_running)
+	{
+		sys_thread_t thread = sys_thread_new("ftp_server", ftp_server, NULL,
+		                                     DEFAULT_THREAD_STACKSIZE, DEFAULT_THREAD_PRIO);
+		ftp_running = thread != NULL;
+		if (thread) CloseHandle(thread);
+	}
+	ReleaseSRWLockExclusive(&ftp_lock);
 }
 
 void ftp_server_stop(void)
 {
-	ftp_stop_flag = true;
-	/* Close the listening socket to unblock netconn_accept() */
-	if (ftp_listen_conn) {
-		netconn_close(ftp_listen_conn);
-		netconn_delete(ftp_listen_conn);
-		ftp_listen_conn = NULL;
-	}
+	AcquireSRWLockExclusive(&ftp_lock);
+	ftp_enabled = false;
+	ReleaseSRWLockExclusive(&ftp_lock);
 }

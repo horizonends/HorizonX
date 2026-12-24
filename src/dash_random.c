@@ -4,15 +4,9 @@
 #include "sodiumx.h"
 #include "dash_random.h"
 
-#define RANDOM_MAX_TITLES 512
+#include <stdlib.h>
 
-typedef struct {
-    char title[MAX_META_LEN];
-    char path[DASH_MAX_PATH];
-} random_pick_t;
-
-static random_pick_t picks[RANDOM_MAX_TITLES];
-static int pick_count;
+static char chosen_title[MAX_META_LEN];
 static char chosen_path[DASH_MAX_PATH];
 static unsigned random_state;
 
@@ -24,61 +18,48 @@ static unsigned random_next(void)
     return random_state;
 }
 
-static int collect_cb(void *param, int argc, char **argv, char **azColName)
+static int read_pick(void *unused, int argc, char **argv, char **columns)
 {
-    (void)param;
-    (void)azColName;
-    if (argc < 2 || argv == NULL || argv[0] == NULL || argv[1] == NULL)
-        return 0;
-    if (pick_count >= RANDOM_MAX_TITLES)
-        return 0;
-    if (strlen(argv[1]) <= 3)
-        return 0;
-    if (dash_hidden_contains(argv[1]))
-        return 0;
-    if (!dash_launcher_is_launchable(argv[1]))
-        return 0;
-
-    strncpy(picks[pick_count].title, argv[0], MAX_META_LEN - 1);
-    picks[pick_count].title[MAX_META_LEN - 1] = '\0';
-    strncpy(picks[pick_count].path, argv[1], DASH_MAX_PATH - 1);
-    picks[pick_count].path[DASH_MAX_PATH - 1] = '\0';
-    pick_count++;
+    (void)unused;
+    (void)columns;
+    if (argc == 2 && argv[0] && argv[1] && strlen(argv[1]) > 3 &&
+        strlen(argv[1]) < sizeof(chosen_path))
+    {
+        lv_snprintf(chosen_title, sizeof(chosen_title), "%s", argv[0]);
+        strcpy(chosen_path, argv[1]);
+    }
     return 0;
 }
 
-static void collect_page(const char *page)
+static bool pick_visible_title(void)
 {
-    char cmd[SQL_MAX_COMMAND_LEN];
-    pick_count = 0;
-    if (page == NULL || page[0] == '\0')
-        return;
+    /* Shuffle visible indices without replacement. A normal pick needs just
+     * one lookup, even for a large library. Skip missing and hidden titles. */
+    int count = dash_scroller_get_item_count();
+    chosen_path[0] = '\0';
+    if (!count) return false;
+    int *order = malloc(count * sizeof(*order));
+    if (!order) return false;
+    for (int i = 0; i < count; ++i) order[i] = i + 1;
 
-    if (strcmp(page, "Recent") == 0)
+    while (count > 0)
     {
-        lv_snprintf(cmd, sizeof(cmd), SQL_TITLE_GET_RECENT,
-                    SQL_TITLE_NAME "," SQL_TITLE_LAUNCH_PATH,
-                    dash_settings.earliest_recent_date, dash_settings.max_recent_items);
-    }
-    else if (strcmp(page, "Favorites") == 0)
-    {
+        unsigned pick = random_next() % (unsigned)count;
+        int id = dash_scroller_get_item_id(order[pick]);
+        order[pick] = order[--count];
+        if (id < 0) continue;
+        char cmd[SQL_MAX_COMMAND_LEN];
         lv_snprintf(cmd, sizeof(cmd),
-                    "SELECT t.%s, t.%s FROM %s t "
-                    "INNER JOIN favorites f ON t.%s = f.launch_path "
-                    "WHERE t.%s != \"__RECENT__\" "
-                    "GROUP BY t.%s ORDER BY f.starred_at DESC",
-                    SQL_TITLE_NAME, SQL_TITLE_LAUNCH_PATH,
-                    SQL_TITLES_NAME, SQL_TITLE_LAUNCH_PATH, SQL_TITLE_PAGE,
-                    SQL_TITLE_LAUNCH_PATH);
+            "SELECT title,launch_path FROM " SQL_TITLES_NAME " t WHERE id=%d "
+            "AND NOT EXISTS(SELECT 1 FROM hidden h WHERE h.launch_path=t.launch_path)", id);
+        db_command_with_callback(cmd, read_pick, NULL);
+        /* Remote titles become launchable only after the user confirms the copy. */
+        if (chosen_path[0] && (dash_smb_is_cache_path(chosen_path) ||
+                               dash_launcher_is_launchable(chosen_path))) break;
+        chosen_path[0] = '\0';
     }
-    else
-    {
-        lv_snprintf(cmd, sizeof(cmd),
-                    "SELECT %s, %s FROM %s WHERE %s = \"%s\"",
-                    SQL_TITLE_NAME, SQL_TITLE_LAUNCH_PATH, SQL_TITLES_NAME,
-                    SQL_TITLE_PAGE, page);
-    }
-    db_command_with_callback(cmd, collect_cb, NULL);
+    free(order);
+    return chosen_path[0] != '\0';
 }
 
 static void random_launch(void *param)
@@ -99,23 +80,12 @@ static void show_empty(void)
 
 void dash_random_open(void)
 {
-    const char *page = dash_scroller_get_current_title();
     char confirm[MAX_META_LEN + 32];
-    int index;
-
-    collect_page(page);
-    if (pick_count == 0 && (page == NULL || strcmp(page, "Games") != 0))
-        collect_page("Games");
-
-    if (pick_count == 0)
+    if (!pick_visible_title())
     {
         show_empty();
         return;
     }
-
-    index = (int)(random_next() % (unsigned)pick_count);
-    strncpy(chosen_path, picks[index].path, sizeof(chosen_path) - 1);
-    chosen_path[sizeof(chosen_path) - 1] = '\0';
-    lv_snprintf(confirm, sizeof(confirm), "%s \"%s\"", dash_tr("random.launch"), picks[index].title);
+    lv_snprintf(confirm, sizeof(confirm), "%s \"%s\"", dash_tr("random.launch"), chosen_title);
     confirmbox_open(confirm, random_launch, NULL);
 }

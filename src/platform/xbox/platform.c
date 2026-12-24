@@ -41,16 +41,6 @@ void xbox_sntp_set_time(uint32_t ntp_s)
     NtSetSystemTime(&ntp_nt_time, NULL);
 }
 
-static bool ftp_running = false;
-
-static void ftp_startup(void *param)
-{
-    DbgPrint("STARTING FTP\n");
-    ftp_running = true;
-    ftp_server();
-    ftp_running = false;
-}
-
 static void sntp_startup(void *param)
 {
     DbgPrint("STARTING SNTP\n");
@@ -98,7 +88,7 @@ static WINAPI DWORD network_startup(LPVOID param)
     DbgPrint("STARTING NETWORK\n");
     nxNetInit(NULL);
     if (dash_settings.ftp_enabled) {
-        sys_thread_new("ftp_startup", ftp_startup, NULL, DEFAULT_THREAD_STACKSIZE, DEFAULT_THREAD_PRIO);
+        ftp_server_start();
     }
     //SNTP should be started in TCPIP thread
     tcpip_callback(sntp_startup, NULL);
@@ -107,13 +97,11 @@ static WINAPI DWORD network_startup(LPVOID param)
 
 void dash_ftp_start(void)
 {
-    if (ftp_running) return;
-    sys_thread_new("ftp_startup", ftp_startup, NULL, DEFAULT_THREAD_STACKSIZE, DEFAULT_THREAD_PRIO);
+    ftp_server_start();
 }
 
 void dash_ftp_stop(void)
 {
-    if (!ftp_running) return;
     ftp_server_stop();
 }
 

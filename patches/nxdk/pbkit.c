@@ -2381,11 +2381,13 @@ int pb_init(void)
 
     // Configure PTIMER to 31.25MHz from the actual GPU clock.
     {
-        uint32_t mdiv = (VIDEOREG(NV_PRAMDAC_NVPLL_COEFF) & NV_PRAMDAC_NVPLL_COEFF_MDIV);
-        uint32_t ndiv = (VIDEOREG(NV_PRAMDAC_NVPLL_COEFF) & NV_PRAMDAC_NVPLL_COEFF_NDIV) >> 8;
-        uint32_t pdiv = (VIDEOREG(NV_PRAMDAC_NVPLL_COEFF) & NV_PRAMDAC_NVPLL_COEFF_PDIV) >> 16;
+        const uint32_t pll = VIDEOREG(NV_PRAMDAC_NVPLL_COEFF);
+        uint32_t mdiv = pll & NV_PRAMDAC_NVPLL_COEFF_MDIV;
+        uint32_t ndiv = (pll & NV_PRAMDAC_NVPLL_COEFF_NDIV) >> 8;
+        uint32_t pdiv = (pll & NV_PRAMDAC_NVPLL_COEFF_PDIV) >> 16;
 
-        if (!mdiv) {
+        /* A zero multiplier would underflow the encoded numerator (num - 1). */
+        if (!mdiv || !ndiv) {
             pb_kill();
             return -5; //invalid GPU internal PLL (Phase Locked Loop=GPU freq generator)
         }

@@ -391,56 +391,24 @@ static void int_read_callback_hook(UTR_T *utr) {
         }
         utr->xfer_len = sizeof(xid_gamepad_in);
     }
-    if (xid_dev->type == XBOX360_WIRED)
+    if (xid_dev->type == XBOX360_WIRED || xid_dev->type == XBOX360_WIRELESS)
     {
-        xid_gamepad_in remap;
-        memset(&remap, 0, sizeof(xid_gamepad_in));
-        uint8_t *rdata = utr->buff;
-        uint16_t xb360_buttons = rdata[3] << 8 | rdata[2];
-
-        remap.startByte = 0;
-        remap.bLength = sizeof(xid_gamepad_in);
-        if (xb360_buttons & (1 << 0)) remap.dButtons |= OGX_GAMEPAD_DPAD_UP;
-        if (xb360_buttons & (1 << 1)) remap.dButtons |= OGX_GAMEPAD_DPAD_DOWN;
-        if (xb360_buttons & (1 << 2)) remap.dButtons |= OGX_GAMEPAD_DPAD_LEFT;
-        if (xb360_buttons & (1 << 3)) remap.dButtons |= OGX_GAMEPAD_DPAD_RIGHT;
-        if (xb360_buttons & (1 << 4)) remap.dButtons |= OGX_GAMEPAD_START;
-        if (xb360_buttons & (1 << 5)) remap.dButtons |= OGX_GAMEPAD_BACK;
-        if (xb360_buttons & (1 << 6)) remap.dButtons |= OGX_GAMEPAD_LEFT_THUMB;
-        if (xb360_buttons & (1 << 7)) remap.dButtons |= OGX_GAMEPAD_RIGHT_THUMB;
-        if (xb360_buttons & (1 << 8)) remap.white = 0xFF;
-        if (xb360_buttons & (1 << 9)) remap.black = 0xFF;
-        if (xb360_buttons & (1 << 12)) remap.a = 0xFF;
-        if (xb360_buttons & (1 << 13)) remap.b = 0xFF;
-        if (xb360_buttons & (1 << 14)) remap.x = 0xFF;
-        if (xb360_buttons & (1 << 15)) remap.y = 0xFF;
-
-        remap.l = (rdata[4] << 8 | rdata[4]) >> 2;
-        remap.r = (rdata[5] << 8 | rdata[5]) >> 2;
-        remap.leftStickX = rdata[7] << 8 | rdata[6];
-        remap.leftStickY = rdata[9] << 8 | rdata[8];
-        remap.rightStickX = rdata[11] << 8 | rdata[10];
-        remap.rightStickY = rdata[13] << 8 | rdata[12];
-
-        if (rdata[1] == 0x14) {
-            memcpy(utr->buff, &remap, sizeof(xid_gamepad_in));
-        } else {
-            goto ignore_and_requeue;
+        /* The wireless receiver prefixes the same 360 report with 4 bytes.
+         * Both reports carry two independent, already 8-bit triggers. */
+        uint8_t *wired = utr->buff;
+        if (xid_dev->type == XBOX360_WIRELESS)
+        {
+            if (utr->xfer_len < 18 || wired[1] != 0x01)
+                goto ignore_and_requeue;
+            wired += 4;
         }
-        utr->xfer_len = sizeof(xid_gamepad_in);
-    }
-    if (xid_dev->type == XBOX360_WIRELESS)
-    {
-        uint8_t *rdata = utr->buff;
-        /* Input reports are 00 01 .. and carry a wired 360 report from byte 4. */
-        if (utr->xfer_len < 18 || rdata[1] != 0x01)
+        else if (utr->xfer_len < 20 || wired[1] != 0x14)
         {
             goto ignore_and_requeue;
         }
 
         xid_gamepad_in remap;
         memset(&remap, 0, sizeof(xid_gamepad_in));
-        uint8_t *wired = rdata + 4;
         uint16_t xb360_buttons = wired[3] << 8 | wired[2];
 
         remap.startByte = 0;

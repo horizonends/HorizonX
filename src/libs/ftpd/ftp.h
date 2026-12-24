@@ -50,30 +50,13 @@ typedef struct
 {
 	uint8_t number;
 	struct netconn *ftp_connection;
-	sys_thread_t *task_handle;
 	ftp_data_t ftp_data;
-	char task_name[12];
+	char task_name[16];
 } server_stru_t;
 
-/**
- * Start the FTP server.
- *
- * This code creates a socket on port 21 to listen for incoming
- * FTP client connections. If this creation fails the code returns
- * Immediately. If the socket is created the task continues.
- *
- * The task loops indefinitely and waits for connections. When a
- * connection is found a port is assigned to the incoming client.
- * A separate task is started for each connection which handles
- * The FTP commands. When the client disconnects the task is
- * stopped.
- *
- * An incoming connection is denied when:
- * - The memory on the CMS is not available
- * - The maximum number of clients is connected
- * - The application is running
- */
-void ftp_server(void);
+/* Start/stop accepting new sessions. Existing transfers finish on their
+ * own client threads. Repeated requests are safe during startup and stop. */
+void ftp_server_start(void);
 void ftp_server_stop(void);
 
 #endif // _FTPS_H_

@@ -29,6 +29,9 @@ void dash_scroller_rescan_all(void);
 void dash_scroller_rescan_page(const char *page_title);
 void dash_scroller_reload_page(const char *page_title);
 void dash_scroller_restore_focus(void);
+int dash_scroller_get_item_count(void);
+/* One-based index into the current, filtered library. */
+int dash_scroller_get_item_id(int index);
 int dash_scroller_get_page_current(void);
 int dash_scroller_get_selected_index(void);
 int dash_scroller_get_page_count();
