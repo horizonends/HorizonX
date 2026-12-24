@@ -316,43 +316,62 @@ void info_update_callback(lv_timer_t *timer)
     lv_obj_t *label = lv_obj_get_child(window, 0);
     lv_label_set_recolor(label, true);
 
-    const CHAR *encoder;
-    static UCHAR mac_address[0x06], serial_number[0x0D];
-    static ULONG video_region, game_region;
-    ULONG type, encoder_check;
-
     static int clock_calc = 0;
-    static ULONG cpu_speed, gpu_speed;
+    static char cpu_speed[16], gpu_speed[16];
     if (clock_calc ^= 1)
     {
         static ULONGLONG f_rdtsc = 0;
         static DWORD f_ticks = 0;
-        cpu_speed = xbox_get_cpu_frequency(&f_rdtsc, &f_ticks) / 1000;
-        gpu_speed = xbox_get_gpu_frequency();
+        ULONG cpu = xbox_get_cpu_frequency(&f_rdtsc, &f_ticks) / 1000;
+        ULONG gpu = xbox_get_gpu_frequency();
+        if (cpu) lv_snprintf(cpu_speed, sizeof(cpu_speed), "%luMHz", cpu);
+        else cpu_speed[0] = 0;
+        if (gpu) lv_snprintf(gpu_speed, sizeof(gpu_speed), "%luMHz", gpu);
+        else gpu_speed[0] = 0;
     }
 
-    static bool first = 1;
-    if (first)
+    // A missing unit must not insert a NUL before the hardware details.
+    char cpu_temp[16] = "Unknown", mb_temp[16] = "Unknown";
+    UCHAR unit = platform_temp_unit;
+    if (unit)
     {
-        first = 0;
-        ExQueryNonVolatileSetting(XC_FACTORY_SERIAL_NUMBER, &type, &serial_number, sizeof(serial_number), NULL);
-        ExQueryNonVolatileSetting(XC_FACTORY_ETHERNET_ADDR, &type, &mac_address, sizeof(mac_address), NULL);
-        ExQueryNonVolatileSetting(XC_FACTORY_AV_REGION, &type, &video_region, sizeof(video_region), NULL);
-        ExQueryNonVolatileSetting(XC_FACTORY_GAME_REGION, &type, &game_region, sizeof(game_region), NULL);
+        lv_snprintf(cpu_temp, sizeof(cpu_temp), "%lu%c", platform_cpu_temp, unit);
+        lv_snprintf(mb_temp, sizeof(mb_temp), "%lu%c", platform_mb_temp, unit);
     }
 
-    encoder = get_encoder_str();
+    // Only cache successful reads. A startup failure can clear on the next refresh.
+    static char serial_number[13], mac_address[18];
+    static ULONG video_region, game_region;
+    static bool have_video, have_game;
+    ULONG type;
+    if (!serial_number[0] &&
+        ExQueryNonVolatileSetting(XC_FACTORY_SERIAL_NUMBER, &type, serial_number, sizeof(serial_number) - 1, NULL) != STATUS_SUCCESS)
+        serial_number[0] = 0;
+    if (!mac_address[0])
+    {
+        UCHAR mac[6];
+        if (ExQueryNonVolatileSetting(XC_FACTORY_ETHERNET_ADDR, &type, mac, sizeof(mac), NULL) == STATUS_SUCCESS)
+            lv_snprintf(mac_address, sizeof(mac_address), "%02x:%02x:%02x:%02x:%02x:%02x",
+                        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    }
+    if (!have_video)
+        have_video = ExQueryNonVolatileSetting(XC_FACTORY_AV_REGION, &type, &video_region, sizeof(video_region), NULL) == STATUS_SUCCESS;
+    if (!have_game)
+        have_game = ExQueryNonVolatileSetting(XC_FACTORY_GAME_REGION, &type, &game_region, sizeof(game_region), NULL) == STATUS_SUCCESS;
+
+    const char *revision = xbox_get_verion();
+    const char *encoder = get_encoder_str();
 
     lv_snprintf(info_text, sizeof(info_text),
                 "%s Date/Time:# %s\n"
                 "%s IP:# %s\n"
                 "%s Tray State:# %s\n"
                 "%s RAM:# %s MB\n"
-                "%s CPU:# %lu%c, %s MB:# %lu%c\n"
-                "%s CPU Freq:# %luMHz, %s GPU Freq:# %luMHz\n"
+                "%s CPU:# %s, %s MB:# %s\n"
+                "%s CPU Freq:# %s, %s GPU Freq:# %s\n"
                 "%s Hardware Version:# %s\n"
                 "%s Serial Number:# %s\n"
-                "%s Mac Address :# %02x:%02x:%02x:%02x:%02x:%02x\n"
+                "%s Mac Address :# %s\n"
                 "%s Encoder:# %s\n"
                 "%s Kernel:# %u.%u.%u.%u\n"
                 "%s Video Region:# %s\n"
@@ -362,15 +381,16 @@ void info_update_callback(lv_timer_t *timer)
                 DASH_MENU_COLOR, xbox_get_ip_address(),
                 DASH_MENU_COLOR, tray_state_str(platform_tray_state),
                 DASH_MENU_COLOR, xbox_get_ram_usage(),
-                DASH_MENU_COLOR, platform_cpu_temp, platform_temp_unit, DASH_MENU_COLOR, platform_mb_temp, platform_temp_unit,
-                DASH_MENU_COLOR, cpu_speed, DASH_MENU_COLOR, gpu_speed,
-                DASH_MENU_COLOR, xbox_get_verion(),
-                DASH_MENU_COLOR, serial_number,
-                DASH_MENU_COLOR, mac_address[0], mac_address[1], mac_address[2], mac_address[3], mac_address[4], mac_address[5],
+                DASH_MENU_COLOR, cpu_temp, DASH_MENU_COLOR, mb_temp,
+                DASH_MENU_COLOR, cpu_speed[0] ? cpu_speed : "Unknown",
+                DASH_MENU_COLOR, gpu_speed[0] ? gpu_speed : "Unknown",
+                DASH_MENU_COLOR, revision,
+                DASH_MENU_COLOR, serial_number[0] ? serial_number : "Unknown",
+                DASH_MENU_COLOR, mac_address[0] ? mac_address : "Unknown",
                 DASH_MENU_COLOR, encoder,
                 DASH_MENU_COLOR, XboxKrnlVersion.Major, XboxKrnlVersion.Minor, XboxKrnlVersion.Build, XboxKrnlVersion.Qfe,
-                DASH_MENU_COLOR, video_region_str(video_region),
-                DASH_MENU_COLOR, game_region_str(game_region),
+                DASH_MENU_COLOR, have_video ? video_region_str(video_region) : "Unknown",
+                DASH_MENU_COLOR, have_game ? game_region_str(game_region) : "Unknown",
                 DASH_MENU_COLOR, BUILD_VERSION);
     lv_label_set_text_static(label, info_text);
 }
