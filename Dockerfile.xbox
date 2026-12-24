@@ -29,3 +29,4 @@ RUN eval $(/usr/src/nxdk/bin/activate -s) && \
 # Output stage - just the build artifacts
 FROM scratch AS output
 COPY --from=builder /usr/src/sodiumx/bin/ /
+COPY --from=builder /usr/src/sodiumx/SodiumX.iso /SodiumX.iso

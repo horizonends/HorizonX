@@ -60,10 +60,21 @@ paths = ["E:/Apps", "F:/Apps"]
 
 ## Build
 
+### Original Xbox development builds
+
+The [Build workflow](https://github.com/horizonends/HorizonX/actions/workflows/build.yml) builds Xbox files on pushes and pull requests targeting `develop`, including PRs retargeted from another branch. The workflow skips changes limited to its ignored paths. Open a successful run and download `HorizonX-Xbox-<revision>` under **Artifacts**. For a PR, the revision identifies the merge commit GitHub tested.
+
+Extract the archive and run `sha256sum -c SHA256SUMS` to check `default.xbe` and `SodiumX.iso`. Development builds do not publish a release or deploy to a console.
+
 ### Original Xbox (via Docker)
+
+To build locally without deploying, run the following command from the repository root with submodules initialized.
+
 ```bash
-./rapid.sh
+bash docker-build.sh
 ```
+
+The files go into `out/`. Use `./rapid.sh` only when you also intend to deploy to a configured Xbox.
 
 ### Original Xbox (native nxdk)
 ```bash

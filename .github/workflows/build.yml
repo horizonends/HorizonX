@@ -2,43 +2,76 @@ name: Build
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
     paths-ignore:
       - '.images/*'
       - 'LICENSE'
       - '.gitignore'
       - '*.md'
-    branches: [ master ]
+    branches: [ master, develop ]
   push:
     paths-ignore:
       - '.images/*'
       - 'LICENSE'
       - '.gitignore'
       - '*.md'
-    branches: [ master ]
+    branches: [ master, develop ]
+
+permissions:
+  contents: read
 
 jobs:
   Xbox:
+    # Include retargeted PRs without rebuilding for title or description edits.
+    if: >-
+      github.event.deleted != true &&
+      (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     runs-on: ubuntu-latest
     steps:
     - name: Checkout Repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         submodules: recursive
-    - name: Build via Docker
+        persist-credentials: false
+    - name: Build Xbox files
+      id: build
       run: |
-        docker build --platform linux/amd64 -f Dockerfile.xbox --target builder -t sodiumx-xbox .
-        mkdir -p out
-        docker run --rm --platform linux/amd64 -v "$(pwd)/out":/out sodiumx-xbox \
-          sh -c "cp /usr/src/sodiumx/bin/default.xbe /usr/src/sodiumx/SodiumX.iso /out/"
+        revision="${GITHUB_SHA::7}"
+        docker build --platform linux/amd64 -f Dockerfile.xbox --target output \
+          --build-arg "GIT_COMMIT_HASH=$revision" --output type=local,dest=out .
+        echo "revision=$revision" >> "$GITHUB_OUTPUT"
+    - name: Verify Xbox files and generate checksums
+      working-directory: out
+      run: |
+        python3 - <<'PYTHON'
+        import os
+        from pathlib import Path
+
+        xbe = Path("default.xbe").read_bytes()
+        iso = Path("SodiumX.iso").read_bytes()
+        revision = os.environ["GITHUB_SHA"][:7].encode("ascii")
+        if not xbe.startswith(b"XBEH") or revision not in xbe:
+            raise SystemExit("Invalid XBE or missing build revision")
+        if b"MICROSOFT*XBOX*MEDIA" not in iso or xbe not in iso:
+            raise SystemExit("Missing Xbox disc signature or mismatched executable")
+        PYTHON
+        sha256sum default.xbe SodiumX.iso > SHA256SUMS
+        cat SHA256SUMS
     - name: Upload Artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: dash_xbox
+        name: >-
+          ${{ (github.base_ref || github.ref_name) == 'develop'
+            && format('HorizonX-Xbox-{0}', steps.build.outputs.revision)
+            || 'dash_xbox' }}
+        if-no-files-found: error
         path: |
           out/SodiumX.iso
           out/default.xbe
+          out/SHA256SUMS
 
   Windows:
+    if: github.event.action != 'edited' && (github.base_ref || github.ref_name) == 'master'
     runs-on: windows-latest
     defaults:
       run:
