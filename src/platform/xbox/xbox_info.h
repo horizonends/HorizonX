@@ -17,11 +17,11 @@ static const char *video_region_str(unsigned int code)
     case 0x00400400:
         return "PAL-M";
     default:
-        return "Unknown:";
+        return "Unknown";
     }
 }
 
-static char *game_region_str(unsigned int code)
+static const char *game_region_str(unsigned int code)
 {
     static char out[256];
     const char *reg0 = "", *reg1 = "", *reg2 = "", *reg3 = "";
@@ -34,60 +34,81 @@ static char *game_region_str(unsigned int code)
     if (code & 0x80000000)
         reg3 = "DEBUG/";
     lv_snprintf(out, sizeof(out), "%s%s%s%s", reg0, reg1, reg2, reg3);
-    int len = strlen(out);
-    out[len - 1] = '\0'; // Knock out last dash
+    size_t len = strlen(out);
+    if (!len) return "Unknown";
+    out[len - 1] = '\0'; // Remove the trailing slash
     return out;
 }
 
-static const char *xbox_get_verion()
+enum xbox_encoder
 {
-    static const char *ver_string = NULL;
-    unsigned int encoder_check;
-    char ver[6];
+    ENCODER_UNKNOWN, ENCODER_FOCUS, ENCODER_XCALIBUR, ENCODER_CONEXANT
+};
 
-    // Return previously calculated version
-    if (ver_string != NULL)
+static enum xbox_encoder xbox_get_encoder(void)
+{
+    static enum xbox_encoder encoder = ENCODER_UNKNOWN;
+    ULONG value;
+    if (encoder != ENCODER_UNKNOWN) return encoder;
+
+    if (HalReadSMBusValue(0xd4, 0x00, FALSE, &value) == STATUS_SUCCESS)
+        encoder = ENCODER_FOCUS;
+    else if (HalReadSMBusValue(0xe0, 0x00, FALSE, &value) == STATUS_SUCCESS)
+        encoder = ENCODER_XCALIBUR;
+    else if (HalReadSMBusValue(0x8a, 0x00, FALSE, &value) == STATUS_SUCCESS)
+        encoder = ENCODER_CONEXANT;
+    return encoder;
+}
+
+static const char *get_encoder_str(void)
+{
+    switch (xbox_get_encoder())
     {
-        return ver_string;
+    case ENCODER_FOCUS: return "Focus FS454";
+    case ENCODER_XCALIBUR: return "Microsoft Xcalibur";
+    case ENCODER_CONEXANT: return "Conexant CX25871";
+    default: return "Unknown";
     }
+}
 
-    HalWriteSMBusValue(0x20, 0x01, FALSE, 0); // reset rev pointer
-    HalReadSMBusValue(0x20, 0x01, 0, (ULONG *)&ver[0]);
-    HalReadSMBusValue(0x20, 0x01, 0, (ULONG *)&ver[1]);
-    HalReadSMBusValue(0x20, 0x01, 0, (ULONG *)&ver[2]);
-    ver[3] = 0;
-    ver[4] = 0;
-    ver[5] = 0;
+static const char *xbox_get_verion(void)
+{
+    static const char *version;
+    if (version) return version;
+
+    // The SMC cycles through three bytes. Restart after any failed read.
+    char ver[4] = {0};
+    if (HalWriteSMBusValue(0x20, 0x01, FALSE, 0) != STATUS_SUCCESS)
+        return "Unknown";
+    for (unsigned int i = 0; i < 3; ++i)
+    {
+        ULONG value = 0;
+        if (HalReadSMBusValue(0x20, 0x01, FALSE, &value) != STATUS_SUCCESS)
+            return "Unknown";
+        ver[i] = (char)(value & 0xff);
+    }
 
     if (strchr(ver, 'D') != NULL)
+        version = "DEVKIT or DEBUGKIT";
+    else if (!strcmp(ver, "B11"))
+        version = "DEBUGKIT Green";
+    else if (!strcmp(ver, "P01"))
+        version = "v1.0";
+    else if (!strcmp(ver, "P05"))
+        version = "v1.1";
+    else if (!strcmp(ver, "P11"))
     {
-        ver_string = "DEVKIT or DEBUGKIT";
+        // A failed Focus probe alone cannot identify a Conexant board.
+        switch (xbox_get_encoder())
+        {
+        case ENCODER_FOCUS: version = "v1.4"; break;
+        case ENCODER_CONEXANT: version = "v1.2/v1.3"; break;
+        default: return "Unknown";
+        }
     }
-    else if (strcmp(ver, ("B11")) == 0)
-    {
-        ver_string = "DEBUGKIT Green";
-    }
-    else if (strcmp(ver, ("P01")) == 0)
-    {
-        ver_string = "v1.0";
-    }
-    else if (strcmp(ver, ("P05")) == 0)
-    {
-        ver_string = "v1.1";
-    }
-    else if (strcmp(ver, ("P11")) == 0)
-    {
-        ver_string = (HalReadSMBusValue(0xD4, 0x00, 0, (ULONG *)&encoder_check) == 0) ? "v1.4" : "v1.2/v1.3";
-    }
-    else if (strcmp(ver, ("P2L")) == 0)
-    {
-        ver_string = "v1.6";
-    }
-    else
-    {
-        ver_string = "Unknown";
-    }
-    return ver_string;
+    else if (!strcmp(ver, "P2L"))
+        version = "v1.6";
+    return version ? version : "Unknown";
 }
 
 static const char *tray_state_str(ULONG tray_state)
@@ -113,37 +134,6 @@ static const char *tray_state_str(ULONG tray_state)
     }
 }
 
-static const char *get_encoder_str()
-{
-    ULONG encoder_check;
-    static const char *encoder_str = NULL;
-
-    // Return previously calculated string
-    if (encoder_str != NULL)
-    {
-        return encoder_str;
-    }
-
-    if (HalReadSMBusValue(0xd4, 0x00, FALSE, &encoder_check) == 0)
-    {
-        encoder_str = "Focus FS454";
-    }
-    else if (HalReadSMBusValue(0xe0, 0x00, FALSE, &encoder_check) == 0)
-    {
-        encoder_str = "Microsoft Xcalibur";
-    }
-    else if (HalReadSMBusValue(0x8a, 0x00, FALSE, &encoder_check) == 0)
-    {
-        encoder_str = "Conexant CX25871";
-    }
-    else
-    {
-        encoder_str = "Unknown";
-    }
-
-    return encoder_str;
-}
-
 static const char *xbox_get_date_time()
 {
     static char datetime[20];
@@ -157,7 +147,8 @@ static const char *xbox_get_ram_usage()
     ULONG mem_size, mem_used;
     MM_STATISTICS MemoryStatistics;
     MemoryStatistics.Length = sizeof(MM_STATISTICS);
-    MmQueryStatistics(&MemoryStatistics);
+    if (MmQueryStatistics(&MemoryStatistics) != STATUS_SUCCESS)
+        return "--";
     mem_size = (MemoryStatistics.TotalPhysicalPages * PAGE_SIZE) / 1024U / 1024U;
     mem_used = mem_size - ((MemoryStatistics.AvailablePages * PAGE_SIZE) / 1024U / 1024U);
 
@@ -167,15 +158,20 @@ static const char *xbox_get_ram_usage()
 
 static void xbox_get_temps(PULONG cpu, PULONG mb, UCHAR *unit)
 {
-    NTSTATUS scpu = HalReadSMBusValue(0x98, 0x01, FALSE, cpu);
-    NTSTATUS smb = HalReadSMBusValue(0x98, 0x00, FALSE, mb);
-    if (scpu != STATUS_SUCCESS  || smb != STATUS_SUCCESS)
+    ULONG raw_cpu = 0, raw_mb = 0;
+    if (HalReadSMBusValue(0x98, 0x01, FALSE, &raw_cpu) != STATUS_SUCCESS ||
+        HalReadSMBusValue(0x98, 0x00, FALSE, &raw_mb) != STATUS_SUCCESS)
     {
-        // If it fails, its probably a 1.6. Read SMC instead
-        HalReadSMBusValue(0x20, 0x09, FALSE, cpu);
-        HalReadSMBusValue(0x20, 0x0A, FALSE, mb);
+        // Some boards provide these readings through the SMC instead.
+        if (HalReadSMBusValue(0x20, 0x09, FALSE, &raw_cpu) != STATUS_SUCCESS ||
+            HalReadSMBusValue(0x20, 0x0A, FALSE, &raw_mb) != STATUS_SUCCESS)
+        {
+            *unit = 0;
+            return;
+        }
     }
-
+    *cpu = raw_cpu;
+    *mb = raw_mb;
     if (dash_settings.use_fahrenheit)
     {
         *cpu = (ULONG)(((float)*cpu * 1.8f) + 32);
@@ -190,31 +186,30 @@ static void xbox_get_temps(PULONG cpu, PULONG mb, UCHAR *unit)
 
 static ULONG xbox_get_cpu_frequency(ULONGLONG *f_rdtsc, DWORD *f_ticks)
 {
-    ULONGLONG s_rdtsc;
-    DWORD s_ticks;
+    ULONGLONG cycles = __rdtsc();
+    DWORD ticks = KeTickCount;
+    DWORD elapsed = ticks - *f_ticks;
+    ULONG frequency = 0;
 
-    s_rdtsc = __rdtsc();
-    s_ticks = KeTickCount;
-
-    s_rdtsc -= *f_rdtsc;
-    s_rdtsc /= s_ticks - *f_ticks;
-
-    *f_rdtsc = __rdtsc();
-    *f_ticks = KeTickCount;
-    return (ULONG)s_rdtsc;
+    if (elapsed && *f_rdtsc && cycles > *f_rdtsc)
+        frequency = (ULONG)((cycles - *f_rdtsc) / elapsed);
+    *f_rdtsc = cycles;
+    *f_ticks = ticks;
+    return frequency;
 }
 
-static ULONG xbox_get_gpu_frequency()
+static ULONG xbox_gpu_mhz(ULONG nvclk_reg)
 {
-    ULONG nvclk_reg, current_nvclk;
-    nvclk_reg = *((volatile ULONG *)0xFD680500);
-    #define BASE_CLOCK_INT 16667
-    current_nvclk = BASE_CLOCK_INT * ((nvclk_reg & 0xFF00) >> 8);
-    current_nvclk /= 1 << ((nvclk_reg & 0x70000) >> 16);
-    current_nvclk /= nvclk_reg & 0xFF;
-    current_nvclk /= 1000;
+    ULONG m = nvclk_reg & 0xff;
+    ULONG n = (nvclk_reg >> 8) & 0xff;
+    ULONG p = (nvclk_reg >> 16) & 7;
+    if (!m || !n) return 0;
+    return (16667u * n) / (m * (1u << p) * 1000u);
+}
 
-    return current_nvclk;
+static ULONG xbox_get_gpu_frequency(void)
+{
+    return xbox_gpu_mhz(*(volatile ULONG *)0xFD680500);
 }
 
 static const char *xbox_get_ip_address()
