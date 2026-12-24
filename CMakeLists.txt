@@ -145,5 +145,8 @@ target_include_directories(SodiumX PUBLIC . libs)
 
 target_link_directories(SodiumX PRIVATE ${SDL2_LIBRARY_DIRS} ${TURBOJPEG_LIBRARY_DIRS} ${LIBJPEG_LIBRARY_DIRS})
 target_link_libraries(SodiumX PRIVATE lvgl sqlite jpg_decoder toml sxml tlsf ${SDL2_LIBRARIES})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(SodiumX PRIVATE m)
+endif()
 
 #target_compile_options(SodiumX PRIVATE -O2)
