@@ -461,9 +461,31 @@ FRESULT ftps_f_write(FIL *fp, struct pbuf *p, uint32_t buflen, uint32_t *written
 
 FRESULT ftps_f_read(FIL *fp, void *buffer, uint32_t len, uint32_t *read, uint32_t position)
 {
-	HANDLE hfile = fp->h;
-	SetFilePointer(hfile, position, NULL, FILE_BEGIN);
-	return (ReadFile(hfile, (LPVOID)buffer, len, (LPDWORD)read, NULL)) ? FR_OK : FR_INVALID_PARAMETER;
+	LARGE_INTEGER offset;
+	offset.QuadPart = position;
+	DWORD count;
+	if (!SetFilePointerEx(fp->h, offset, NULL, FILE_BEGIN) ||
+	    !ReadFile(fp->h, buffer, len, &count, NULL))
+		return FR_DISK_ERR;
+	*read = count;
+	return FR_OK;
+}
+
+FRESULT ftps_f_open_read(FIL *fp, const char *path, uint32_t *size)
+{
+	FRESULT result = ftps_f_open(fp, path, FA_READ);
+	if (result != FR_OK)
+		return result;
+
+	// Query the open handle. A length of UINT32_MAX is valid on FATX.
+	LARGE_INTEGER length;
+	if (!GetFileSizeEx(fp->h, &length) || length.QuadPart < 0 || length.QuadPart > UINT32_MAX)
+	{
+		ftps_f_close(fp);
+		return FR_DISK_ERR;
+	}
+	*size = (uint32_t)length.QuadPart;
+	return FR_OK;
 }
 
 FRESULT ftps_f_mkdir(const char *path)
