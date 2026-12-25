@@ -11,8 +11,10 @@
 
 #include "sodiumx.h"
 #include "dash_backup.h"
+#include "dash_restore.h"
 #include "dash_remote.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -22,12 +24,14 @@
 #include <lwip/netdb.h>
 #include <windows.h>
 #define bk_connect(s,a,l) lwip_connect(s,a,l)
+#define bk_ioctl lwip_ioctl
 #else
-#include <fcntl.h>
-#include <errno.h>
+#include <poll.h>
+#include <sys/ioctl.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #define bk_connect(s,a,l) connect(s,a,l)
+#define bk_ioctl ioctl
 #endif
 
 /* Use shared socket macros from header */
@@ -71,6 +75,8 @@ static int manifest_count = 0;
 static volatile bool manifest_ready = false;
 static SDL_Thread *scan_thread = NULL;
 static bool backup_initialized = false;
+static SDL_atomic_t restoring;
+static bool recovery_pending;
 
 static char status_buf[128] = "Never run";
 static char last_backup_time[32] = "Never";
@@ -301,7 +307,7 @@ static void clear_session(void)
 /* ══════════════════════════════════════════════════════════════════
  *  Network helpers
  * ══════════════════════════════════════════════════════════════════ */
-static SOCKET_TYPE connect_to_server(void)
+static SOCKET_TYPE connect_to_server(bool timed)
 {
     if (!dash_settings.backup_server[0]) return INVALID_SOCK;
 
@@ -314,11 +320,23 @@ static SOCKET_TYPE connect_to_server(void)
     addr.sin_port = htons(dash_settings.backup_port ? dash_settings.backup_port : DASH_BACKUP_PORT_DEFAULT);
     addr.sin_addr.s_addr = inet_addr(dash_settings.backup_server);
 
+    int nonblocking = 1;
+    if (timed && bk_ioctl(fd, FIONBIO, &nonblocking) != 0) goto failed;
     if (bk_connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        bk_closesocket(fd);
-        return INVALID_SOCK;
+        if (!timed || errno != EINPROGRESS) goto failed;
+        struct pollfd p = { .fd = fd, .events = POLLOUT };
+        int error = 0;
+        socklen_t len = sizeof(error);
+        if (poll(&p, 1, DASH_BACKUP_CONNECT_TIMEOUT_MS) <= 0 ||
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) != 0 || error) goto failed;
     }
+    nonblocking = 0;
+    if (timed && bk_ioctl(fd, FIONBIO, &nonblocking) != 0) goto failed;
     return fd;
+
+failed:
+    bk_closesocket(fd);
+    return INVALID_SOCK;
 }
 
 static int recv_line(SOCKET_TYPE fd, char *buf, int max)
@@ -440,7 +458,7 @@ static int backup_thread_fn(void *param)
     for (int attempt = 0; attempt < 10 && !abort_requested; attempt++) {
         dash_printf(LEVEL_TRACE, "[BACKUP] Connect attempt %d to %s:%d\n",
                     attempt + 1, dash_settings.backup_server, dash_settings.backup_port);
-        fd = connect_to_server();
+        fd = connect_to_server(false);
         if (fd != INVALID_SOCK) break;
         SDL_Delay(2000);
     }
@@ -502,9 +520,9 @@ static int backup_thread_fn(void *param)
             platform_get_iso8601_time(last_backup_time);
             last_backup_synced = true;
             set_status("Up to date");
-            set_state(BACKUP_DONE);
             bk_closesocket(fd);
             clear_session();
+            set_state(BACKUP_DONE);
             return 0;
         }
         if (need_count > DASH_BACKUP_MAX_FILES) need_count = DASH_BACKUP_MAX_FILES;
@@ -562,9 +580,9 @@ static int backup_thread_fn(void *param)
         set_status("Done: %d files (no server confirm)", transferred);
     }
 
-    set_state(BACKUP_DONE);
     bk_closesocket(fd);
     clear_session();
+    set_state(BACKUP_DONE);
     return 0;
 
 abort:
@@ -595,6 +613,12 @@ void dash_backup_init(void)
 
     state_mutex = SDL_CreateMutex();
     manifest_mutex = SDL_CreateMutex();
+    if (!dash_restore_recover()) {
+        recovery_pending = true;
+        set_status("Restore recovery failed. Check save storage and restart.");
+        set_state(BACKUP_FAILED);
+        return;
+    }
     manifest = malloc(sizeof(backup_file_t) * DASH_BACKUP_MAX_FILES);
     if (!manifest) return;
 
@@ -608,8 +632,41 @@ void dash_backup_init(void)
     scan_thread = SDL_CreateThread(scan_thread_fn, "backup_scan", NULL);
 }
 
+/* Both start functions run on the UI thread. Reserve before spawning so a
+ * second button press or a launch backup cannot race the restore worker. */
+bool dash_backup_begin_restore(void)
+{
+    if (SDL_AtomicGet(&restoring) || recovery_pending || !manifest) return false;
+    backup_state_t cur = dash_backup_get_state();
+    if (cur != BACKUP_DONE && cur != BACKUP_IDLE) return false;
+    SDL_AtomicSet(&restoring, 1);
+    return true;
+}
+
+void dash_backup_end_restore(restore_result_t result)
+{
+    if (result == RESTORE_OK) {
+        /* A cached transfer and manifest describe the pre-restore files. */
+        if (scan_thread) {
+            SDL_WaitThread(scan_thread, NULL);
+            scan_thread = NULL;
+        }
+        clear_session();
+        last_backup_synced = false;
+        scan_thread_fn(NULL);
+        set_status("Restore complete. Backup pending.");
+    } else if (result == RESTORE_RECOVERY_NEEDED) {
+        recovery_pending = true;
+        last_backup_synced = false;
+        set_status("Restore recovery failed. Check save storage and restart.");
+        set_state(BACKUP_FAILED);
+    }
+    SDL_AtomicSet(&restoring, 0);
+}
+
 void dash_backup_start(void)
 {
+    if (SDL_AtomicGet(&restoring) || recovery_pending || !manifest) return;
     dash_printf(LEVEL_TRACE, "[BACKUP] dash_backup_start() server='%s'\n",
                 dash_settings.backup_server);
     if (!dash_settings.backup_server[0]) {
@@ -628,8 +685,10 @@ void dash_backup_start(void)
         scan_thread = SDL_CreateThread(scan_thread_fn, "backup_scan", NULL);
     }
 
+    set_state(BACKUP_CONNECTING);
     backup_thread = SDL_CreateThread(backup_thread_fn, "backup_xfer", NULL);
-    SDL_DetachThread(backup_thread);
+    if (backup_thread) SDL_DetachThread(backup_thread);
+    else set_state(BACKUP_FAILED);
 }
 
 void dash_backup_abort(void)
@@ -640,6 +699,8 @@ void dash_backup_abort(void)
 void dash_backup_deinit(void)
 {
     abort_requested = true;
+    dash_restore_stop();
+    while (SDL_AtomicGet(&restoring)) SDL_Delay(10);
     if (scan_thread) {
         SDL_WaitThread(scan_thread, NULL);
         scan_thread = NULL;
@@ -674,21 +735,25 @@ bool dash_backup_is_synced(void)
 }
 
 /* ── Shared helpers for context menu ── */
-BK_SOCKET_TYPE dash_backup_connect(void) { return connect_to_server(); }
-int dash_backup_recv_line(BK_SOCKET_TYPE fd, char *buf, int max) { return recv_line(fd, buf, max); }
+BK_SOCKET_TYPE dash_backup_connect(void) { return connect_to_server(true); }
 
-void dash_backup_send_line(BK_SOCKET_TYPE fd, const char *fmt, ...)
+bool dash_backup_send_line(BK_SOCKET_TYPE fd, const char *fmt, ...)
 {
     char buf[512];
     va_list ap;
     va_start(ap, fmt);
-    int len = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+    int len = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    buf[len] = '\n';
-    bk_send(fd, buf, len + 1);
-}
-
-bool dash_backup_resolve_path(const char *rel_path, char *out, int out_size)
-{
-    return resolve_full_path(rel_path, out, out_size);
+    if (len < 0 || len >= (int)sizeof(buf)) return false;
+    buf[len++] = '\n';
+    for (int sent = 0; sent < len; ) {
+#ifdef MSG_NOSIGNAL
+        int n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
+#else
+        int n = bk_send(fd, buf + sent, len - sent);
+#endif
+        if (n <= 0) return false;
+        sent += n;
+    }
+    return true;
 }

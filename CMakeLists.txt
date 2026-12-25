@@ -72,6 +72,7 @@ set(SOURCES
     src/dash_sysinfo.c
     src/dash_remote.c
     src/dash_backup.c
+    src/dash_restore.c
     src/dash_context_menu.c
     src/dash_overlay_menu.c
     src/dash_keyboard.c
