@@ -313,8 +313,9 @@ static void pasv_con_close(ftp_data_t *ftp)
 	// delete socket
 	netconn_delete(ftp->listdataconn);
 
-	// set to null to be sure
+	// Avoid immediately rebinding the port of a discarded connection.
 	ftp->listdataconn = NULL;
+	ftp->data_port_incremented = (ftp->data_port_incremented + 1) % PORT_INCREMENT_OFFSET;
 }
 
 static int data_con_open(ftp_data_t *ftp)
@@ -460,22 +461,23 @@ static uint8_t path_build(char *current_path, char *ftp_param)
 		// remove characters until '/' is found
 		path_up_a_level(current_path);
 	}
-	// The incoming parameter doesn't contain a slash? this means that
-	// the parameter is only the folder name and it should be appended
 	else if (ftp_param[0] != '/')
 	{
-		// should we concatinate '/'?
-		if (current_path[strlen(current_path) - 1] != '/')
-			strncat(current_path, "/", FTP_CWD_SIZE);
-
-		// concatinate parameter to string
-		strncat(current_path, ftp_param, FTP_CWD_SIZE);
+		size_t len = strlen(current_path);
+		size_t extra = current_path[len - 1] != '/';
+		size_t name_len = strlen(ftp_param);
+		// The Win32 conversion buffer is smaller than FTP_CWD_SIZE.
+		if (len + extra + name_len >= _MAX_LFN)
+			return 0;
+		if (extra)
+			current_path[len++] = '/';
+		memcpy(current_path + len, ftp_param, name_len + 1);
 	}
-	// The incoming parameter starts with a slash. This means that
-	// the parameter is the whole path.
 	else
 	{
-		strncpy(current_path, ftp_param, FTP_CWD_SIZE);
+		if (strlen(ftp_param) >= _MAX_LFN)
+			return 0;
+		strcpy(current_path, ftp_param);
 	}
 
 	// If the string is longer than 1 character and ends with '/', remove it
@@ -483,12 +485,7 @@ static uint8_t path_build(char *current_path, char *ftp_param)
 	if (current_path[strl] == '/' && strl > 1)
 		current_path[strl] = 0;
 
-	// does the string fit? success
-	if (strlen(current_path) < FTP_CWD_SIZE)
-		return 1;
-
-	// failed
-	return 0;
+	return 1;
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -626,8 +623,7 @@ static void ftp_cmd_pasv(ftp_data_t *ftp)
 		// send error
 		ftp_send(ftp, "425 Can't set connection management to passive\r\n");
 
-		// reset data conn mode
-		ftp->data_conn_mode = DCM_NOT_SET;
+		pasv_con_close(ftp);
 	}
 #else
 	// send error
@@ -846,184 +842,111 @@ static void ftp_cmd_noop(ftp_data_t *ftp)
 	ftp_send(ftp, "200 Zzz...\r\n");
 }
 
-#include <profileapi.h>
 static void ftp_cmd_retr(ftp_data_t *ftp)
 {
-	// are we not yet logged in?
 	if (!FTP_IS_LOGGED_IN(ftp))
 		return;
 
-	// parmeter ok?
-	if (strlen(ftp->parameters) == 0)
+	if (!ftp->parameters[0])
 	{
 		ftp_send(ftp, "501 No file name\r\n");
 		return;
 	}
 
-	// can we create a valid path from the parameter?
-	if (!path_build(ftp->path, ftp->parameters))
+	char path[FTP_CWD_SIZE];
+	strcpy(path, ftp->path);
+	if (!path_build(path, ftp->parameters))
 	{
 		ftp_send(ftp, "500 Command line too long\r\n");
 		return;
 	}
 
-	// does the chosen file exist?
-	if (ftps_f_stat(ftp->path, &ftp->finfo) != FR_OK)
+	uint32_t size;
+	if (ftps_f_open_read(&ftp->file, path, &size) != FR_OK)
 	{
-		// go up a level again
-		path_up_a_level(ftp->path);
-
-		// send error to client
-		ftp_send(ftp, "550 File %s not found\r\n", ftp->parameters);
-
-		// go back
+		ftp_send(ftp, "550 Can't open %s\r\n", ftp->parameters);
 		return;
 	}
-
-	// can we open the file?
-	if (ftps_f_open(&ftp->file, ftp->path, FA_READ) != FR_OK)
+	if (ftp->file_restart_pos > size)
 	{
-		// go up a level again
-		path_up_a_level(ftp->path);
-
-		// send error to client
-		ftp_send(ftp, "450 Can't open %s\r\n", ftp->parameters);
-
-		// go back
+		ftps_f_close(&ftp->file);
+		ftp_send(ftp, "554 Restart position beyond end of file\r\n");
 		return;
 	}
-
-	// can we connect to the client?
 	if (data_con_open(ftp) != 0)
 	{
-		// go up a level again
-		path_up_a_level(ftp->path);
-
-		// close file
 		ftps_f_close(&ftp->file);
-
-		// send error to client
 		ftp_send(ftp, "425 Can't create connection\r\n");
-
-		// go back
 		return;
 	}
 
-	// feedback
-	FTP_CONN_DEBUG(ftp, "Sending %s\r\n", ftp->parameters);
+	uint32_t position = (uint32_t)ftp->file_restart_pos;
+	ftp_send(ftp, "150 Connected to port %u, %lu bytes to download\r\n",
+	         ftp->data_port, (unsigned long)(size - position));
 
-	// grab the optional start position and reset it for next time
-	uint32_t restart_position = ftp->file_restart_pos;
-	if (restart_position > ftp->finfo.fsize)
+	// The file is opened with FILE_FLAG_NO_BUFFERING. Start at an aligned
+	// offset, skipping the prefix in memory only on the first block.
+	const char *reply = "226 File successfully transferred\r\n";
+	char *buffer = ftp->file.cache_buf[0];
+	while (position < size)
 	{
-		ftp_send(ftp, "530 Invalid restart position\r\n");
-		goto done;
-	}
-	ftp->file_restart_pos = 0;
-
-	// send accept to client
-	ftp_send(ftp, "150 Connected to port %u, %lu bytes to download\r\n", ftp->data_port, ftp->finfo.fsize - restart_position);
-
-	// variables used in loop
-	uint32_t total_bytes_read = 0;
-	uint32_t bytes_transferred = 0;
-	uint32_t bytes_read;
-
-	// loop while reading is OK
-	while (1)
-	{
-		// read from file ok?
-		bytes_read = 0;
-		if (ftps_f_read(&ftp->file, ftp->file.cache_buf[0], FILE_CACHE_SIZE, &bytes_read, restart_position + total_bytes_read) != FR_OK)
+		uint32_t skip = position % PAGE_SIZE;
+		uint32_t count;
+		if (ftps_f_read(&ftp->file, buffer, FILE_CACHE_SIZE, &count, position - skip) != FR_OK ||
+		    count <= skip || count - skip > size - position)
 		{
-			ftp_send(ftp, "550 File read failure\r\n");
-			break;
-		}
-		total_bytes_read += bytes_read;
-
-		// done with file
-		if(bytes_read == 0)
-		{
-			ftp_send(ftp, "226 File successfully transferred\r\n");
+			reply = "451 File read failure\r\n";
 			break;
 		}
 
-		// write data to socket
-		bytes_transferred = 0;
-		while (bytes_transferred < bytes_read)
+		while (skip < count)
 		{
-			uint32_t xfer_remain = (bytes_read - bytes_transferred);
-			uint32_t xfer_len = (xfer_remain < FTP_BUF_SIZE) ? xfer_remain : FTP_BUF_SIZE;
-			err_t con_err = netconn_write(ftp->dataconn, &ftp->file.cache_buf[0][bytes_transferred], xfer_len, NETCONN_COPY);
-			if (con_err != ERR_OK)
+			uint32_t len = count - skip;
+			if (len > FTP_BUF_SIZE)
+				len = FTP_BUF_SIZE;
+			if (netconn_write(ftp->dataconn, buffer + skip, len, NETCONN_COPY) != ERR_OK)
 			{
-				ftp_send(ftp, "426 LWIP network error code %d, transfer aborted\r\n", con_err);
+				reply = "426 Transfer aborted\r\n";
 				goto done;
 			}
-			bytes_transferred += xfer_len;
+			skip += len;
+			position += len;
 		}
 	}
-	done:
 
-	// feedback
-	FTP_CONN_DEBUG(ftp, "Sent %u bytes\r\n", bytes_transferred);
-
-	// close file
-	ftps_f_close(&ftp->file);
-
-	// go up a level again
-	path_up_a_level(ftp->path);
-
-	// close data socket
+done:
 	data_con_close(ftp);
+	ftps_f_close(&ftp->file);
+	ftp_send(ftp, "%s", reply);
 }
 
 static void ftp_cmd_stor(ftp_data_t *ftp)
 {
-	// are we not yet logged in?
 	if (!FTP_IS_LOGGED_IN(ftp))
 		return;
-
-	// argument valid?
-	if (strlen(ftp->parameters) == 0)
+	if (!ftp->parameters[0])
 	{
 		ftp_send(ftp, "501 No file name\r\n");
 		return;
 	}
 
-	// is the path valid?
+	// Establish the data connection before CREATE_ALWAYS can truncate a file.
+	if (data_con_open(ftp) != 0)
+	{
+		ftp_send(ftp, "425 Can't create connection\r\n");
+		return;
+	}
 	if (!path_build(ftp->path, ftp->parameters))
 	{
+		data_con_close(ftp);
 		ftp_send(ftp, "500 Command line too long\r\n");
 		return;
 	}
-
-	// does the path exist?
 	if (ftps_f_open(&ftp->file, ftp->path, FA_CREATE_ALWAYS | FA_WRITE) != FR_OK)
 	{
-		// go up a level again
+		data_con_close(ftp);
 		path_up_a_level(ftp->path);
-
-		// send error to client
 		ftp_send(ftp, "450 Can't open/create %s\r\n", ftp->parameters);
-
-		// go back
-		return;
-	}
-
-	// can we set up a data connection?
-	if (data_con_open(ftp) != 0)
-	{
-		// go up a level again
-		path_up_a_level(ftp->path);
-
-		// send error to client
-		ftp_send(ftp, "425 Can't create connection\r\n");
-
-		// close file
-		ftps_f_close(&ftp->file);
-
-		// go back
 		return;
 	}
 
@@ -1483,10 +1406,17 @@ static void ftp_cmd_rest(ftp_data_t *ftp)
 	if (!FTP_IS_LOGGED_IN(ftp))
 		return;
 
-	// sets the restart file position
-	uint32_t pos = strtoul(ftp->parameters, NULL, 0);
-	ftp->file_restart_pos = pos;
-	ftp_send(ftp, "350 Restarting at %d\r\n", pos);
+	ftp->file_restart_pos = 0;
+	if (!ftp->parameters[0] || strspn(ftp->parameters, "0123456789") != strlen(ftp->parameters))
+	{
+		pasv_con_close(ftp);
+		ftp_send(ftp, "501 Expected a decimal restart position\r\n");
+		return;
+	}
+
+	// Check the range when the transfer command identifies the file.
+	ftp->file_restart_pos = strtoull(ftp->parameters, NULL, 10);
+	ftp_send(ftp, "350 Restarting at %s\r\n", ftp->parameters);
 }
 
 static ftp_cmd_t ftpd_commands[] = {
@@ -1549,14 +1479,25 @@ static uint8_t ftp_process_command(ftp_data_t *ftp)
 		cmd++;
 	}
 
-	// TODO: only allow RETR to follow a REST
-
-	// did we find a command?
-	if (cmd->cmd != NULL && cmd->func != NULL)
+	// STOR replaces a file. Never overwrite its beginning with the tail of
+	// an interrupted upload when the client asked for a restart.
+	if (cmd->func == ftp_cmd_stor && ftp->file_restart_pos)
+		ftp_send(ftp, "504 Resuming uploads is not supported\r\n");
+	else if (cmd->func != NULL)
 		cmd->func(ftp);
 	// no command found, unknown
 	else
 		ftp_send(ftp, "500 Unknown command\r\n");
+
+	// A restart applies to a single transfer attempt, including failed opens.
+	if (cmd->func == ftp_cmd_retr || cmd->func == ftp_cmd_stor || cmd->func == ftp_cmd_list)
+	{
+		ftp->file_restart_pos = 0;
+		// A passive client may already be queued when we reject the command.
+		// Do not let the next request accept that stale connection.
+		if (ftp->data_conn_mode != DCM_NOT_SET)
+			pasv_con_close(ftp);
+	}
 
 	// ftp is still running
 	return 1;
@@ -1584,6 +1525,7 @@ void ftp_service(struct netconn *ctrlcn, ftp_data_t *ftp)
 	ftp->data_port = 0;
 	ftp->data_conn_mode = DCM_NOT_SET;
 	ftp->user = FTP_USER_NONE;
+	ftp->file_restart_pos = 0;
 
 	// bugfix which works around ports which are already in use (from a previous connection)
 	ftp->data_port_incremented = (ftp->data_port_incremented + 1) % PORT_INCREMENT_OFFSET;
