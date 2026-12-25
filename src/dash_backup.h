@@ -118,8 +118,7 @@ bool dash_backup_is_synced(void);
 
 BK_SOCKET_TYPE dash_backup_connect(void);
 int dash_backup_recv_line(BK_SOCKET_TYPE fd, char *buf, int max);
-void dash_backup_send_line(BK_SOCKET_TYPE fd, const char *fmt, ...);
-bool dash_backup_resolve_path(const char *rel_path, char *out, int out_size);
+bool dash_backup_send_line(BK_SOCKET_TYPE fd, const char *fmt, ...);
 
 #ifdef __cplusplus
 }

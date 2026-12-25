@@ -37,6 +37,7 @@ SRCS += \
     $(CURDIR)/src/dash_sysinfo.c \
     $(CURDIR)/src/dash_remote.c \
     $(CURDIR)/src/dash_backup.c \
+    $(CURDIR)/src/dash_restore.c \
     $(CURDIR)/src/dash_context_menu.c \
     $(CURDIR)/src/dash_overlay_menu.c \
     $(CURDIR)/src/dash_keyboard.c \

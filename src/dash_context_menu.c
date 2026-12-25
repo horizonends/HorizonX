@@ -6,6 +6,7 @@
 #include "dash_anim.h"
 #include "dash_context_menu.h"
 #include "dash_backup.h"
+#include "dash_restore.h"
 #include "dash_panel.h"
 #include "dash_pill_data.h"
 
@@ -140,9 +141,18 @@ static int restore_selected = 0;
 static lv_obj_t *restore_items[MAX_SNAPSHOTS];
 static lv_obj_t *restore_btns[MAX_SNAPSHOTS]; /* pill button containers */
 static lv_obj_t *restore_status_lbl = NULL;
-static volatile bool restore_list_ready = false;
-static volatile bool restore_in_progress = false;
 static bool restore_list_built = false;
+
+/* One worker owns the request and result buffers while LISTING or RESTORING.
+ * Publish a completed result before the UI reads it, even across panel changes. */
+enum {
+    LIST_IDLE, LISTING, LIST_READY, LIST_FAILED, RESTORING,
+    RESTORED, RESTORE_ERROR, RECOVERY_ERROR
+};
+static SDL_atomic_t restore_state;
+static char restore_title[sizeof(ctx_title_id)];
+static char restore_name[sizeof(snapshots[0].name)];
+static char restore_failed_path[RESTORE_PATH_SIZE];
 
 /* ── DB callback to get title info ── */
 static int ctx_db_callback(void *param, int argc, char **argv, char **azColName)
@@ -309,7 +319,7 @@ static void build_loading_placeholder(lv_obj_t *body, const char *section_title)
     } else if (st == BACKUP_CONNECTING) {
         lv_label_set_text(sub, "Connecting to backup server...");
     } else if (st == BACKUP_FAILED) {
-        lv_label_set_text(sub, "Could not reach backup server.");
+        lv_label_set_text(sub, dash_backup_get_status());
     } else {
         lv_label_set_text(sub, "Waiting for backup server...");
     }
@@ -326,6 +336,11 @@ static bool is_server_ready(void)
 
 static void build_force_section(lv_obj_t *body)
 {
+    if (backup_poll_timer) {
+        lv_timer_del(backup_poll_timer);
+        backup_poll_timer = NULL;
+    }
+    force_btn_img = NULL;
     if (!is_server_ready()) {
         build_loading_placeholder(body, "Force Backup");
         return;
@@ -416,7 +431,6 @@ static void build_force_section(lv_obj_t *body)
     lv_obj_set_style_text_font(backup_detail_lbl, &dash_font_ui_14, LV_PART_MAIN);
 
     force_poll_update();
-    if (backup_poll_timer) lv_timer_del(backup_poll_timer);
     backup_poll_timer = lv_timer_create((lv_timer_cb_t)force_poll_update, 500, NULL);
 }
 
@@ -433,123 +447,83 @@ static bool force_on_key(lv_key_t key)
 }
 
 /* ── Restore section ── */
+static int current_restore_state(void)
+{
+    int state = SDL_AtomicGet(&restore_state);
+    if (state != LISTING && state != RESTORING && strcmp(restore_title, ctx_title_id))
+        return LIST_IDLE;
+    return state;
+}
+
 static int fetch_snapshots_thread(void *param)
 {
     (void)param;
-    snapshot_count = 0;
-    restore_list_ready = false;
-
-    BK_SOCKET_TYPE fd = dash_backup_connect();
-    if (fd == BK_INVALID_SOCK) { restore_list_ready = true; return 1; }
-
+    int result = LIST_FAILED;
     char line[256];
-    dash_backup_send_line(fd, "LIST %s", ctx_title_id);
+    BK_SOCKET_TYPE fd = dash_backup_connect();
+    if (fd == BK_INVALID_SOCK) goto done;
+    if (!dash_backup_send_line(fd, "LIST %s", restore_title) ||
+        dash_backup_recv_line(fd, line, sizeof(line)) < 0 ||
+        strncmp(line, "SNAPSHOTS ", 10)) goto done;
 
-    if (dash_backup_recv_line(fd, line, sizeof(line)) < 0 ||
-        strncmp(line, "SNAPSHOTS ", 10) != 0) {
-        bk_closesocket(fd);
-        restore_list_ready = true;
-        return 1;
-    }
-
-    int count = atoi(line + 10);
+    char *end;
+    long count = strtol(line + 10, &end, 10);
+    if (end == line + 10 || *end || count < 0) goto done;
     if (count > MAX_SNAPSHOTS) count = MAX_SNAPSHOTS;
 
-    for (int i = 0; i < count; i++) {
-        if (dash_backup_recv_line(fd, line, sizeof(line)) < 0) break;
+    for (int i = 0; i < count; ++i) {
+        if (dash_backup_recv_line(fd, line, sizeof(line)) < 0) goto done;
         char *tab1 = strchr(line, '\t');
-        if (!tab1) continue;
+        if (!tab1) goto done;
         *tab1 = '\0';
         char *tab2 = strchr(tab1 + 1, '\t');
-        if (!tab2) continue;
+        if (!tab2) goto done;
         *tab2 = '\0';
-        strncpy(snapshots[snapshot_count].name, line, sizeof(snapshots[0].name) - 1);
-        snapshots[snapshot_count].file_count = atoi(tab1 + 1);
-        snapshots[snapshot_count].total_size = atoi(tab2 + 1);
-        snapshot_count++;
+        if (!line[0] || strlen(line) >= sizeof(snapshots[i].name) ||
+            strpbrk(line, " /\\\r") || !strcmp(line, ".") || !strcmp(line, "..")) goto done;
+        strcpy(snapshots[i].name, line);
+        snapshots[i].file_count = atoi(tab1 + 1);
+        snapshots[i].total_size = atoi(tab2 + 1);
     }
+    snapshot_count = (int)count;
+    result = LIST_READY;
 
-    bk_closesocket(fd);
-    restore_list_ready = true;
-    return 0;
+done:
+    if (fd != BK_INVALID_SOCK) bk_closesocket(fd);
+    SDL_AtomicSet(&restore_state, result);
+    return result != LIST_READY;
+}
+
+static void start_snapshot_list(void)
+{
+    strcpy(restore_title, ctx_title_id);
+    restore_list_built = false;
+    restore_selected = 0;
+    snapshot_count = 0;
+    SDL_AtomicSet(&restore_state, LISTING);
+    SDL_Thread *t = SDL_CreateThread(fetch_snapshots_thread, "bk_list", NULL);
+    if (t) SDL_DetachThread(t);
+    else SDL_AtomicSet(&restore_state, LIST_FAILED);
 }
 
 static int restore_snapshot_thread(void *param)
 {
-    int idx = (int)(intptr_t)param;
-    restore_in_progress = true;
-
+    (void)param;
+    restore_result_t result = RESTORE_FAILED;
     BK_SOCKET_TYPE fd = dash_backup_connect();
-    if (fd == BK_INVALID_SOCK) { restore_in_progress = false; return 1; }
-
-    char line[512];
-    dash_backup_send_line(fd, "RESTORE %s %s", snapshots[idx].name, ctx_title_id);
-
-    if (dash_backup_recv_line(fd, line, sizeof(line)) < 0 ||
-        strncmp(line, "RESTORE_BEGIN ", 14) != 0) {
+    if (fd != BK_INVALID_SOCK) {
+        if (dash_backup_send_line(fd, "RESTORE %s %s", restore_name, restore_title))
+            result = dash_restore_receive(fd, restore_title, restore_failed_path);
         bk_closesocket(fd);
-        restore_in_progress = false;
-        return 1;
     }
-
-    int file_count = atoi(line + 14);
-    dash_printf(LEVEL_TRACE, "[BACKUP] Restoring %d files from %s\n", file_count, snapshots[idx].name);
-
-    for (int i = 0; i < file_count; i++) {
-        if (dash_backup_recv_line(fd, line, sizeof(line)) < 0) break;
-        if (strncmp(line, "RFILE ", 6) != 0) break;
-
-        char *tab = strchr(line + 6, '\t');
-        if (!tab) break;
-        *tab = '\0';
-        char *rel_path = line + 6;
-        int size = atoi(tab + 1);
-
-        char full[DASH_MAX_PATH];
-        if (!dash_backup_resolve_path(rel_path, full, sizeof(full))) {
-            /* Skip data for unknown path */
-            for (int rem = size; rem > 0; ) {
-                char skip[512];
-                int chunk = rem > (int)sizeof(skip) ? (int)sizeof(skip) : rem;
-                int n = bk_recv(fd, skip, chunk);
-                if (n <= 0) goto done;
-                rem -= n;
-            }
-            continue;
-        }
-
-        dash_printf(LEVEL_TRACE, "[BACKUP] Restoring %s (%d bytes)\n", full, size);
-        FILE *f = fopen(full, "wb");
-        if (!f) {
-            for (int rem = size; rem > 0; ) {
-                char skip[512];
-                int chunk = rem > (int)sizeof(skip) ? (int)sizeof(skip) : rem;
-                int n = bk_recv(fd, skip, chunk);
-                if (n <= 0) goto done;
-                rem -= n;
-            }
-            continue;
-        }
-
-        int received = 0;
-        char chunk[4096];
-        while (received < size) {
-            int to_recv = size - received;
-            if (to_recv > (int)sizeof(chunk)) to_recv = (int)sizeof(chunk);
-            int n = bk_recv(fd, chunk, to_recv);
-            if (n <= 0) { fclose(f); goto done; }
-            fwrite(chunk, 1, n, f);
-            received += n;
-        }
-        fclose(f);
-    }
-    dash_backup_recv_line(fd, line, sizeof(line));
-
-done:
-    bk_closesocket(fd);
-    restore_in_progress = false;
-    dash_printf(LEVEL_TRACE, "[BACKUP] Restore complete\n");
-    return 0;
+    if (result == RESTORE_OK)
+        dash_printf(LEVEL_TRACE, "[BACKUP] Restore complete\n");
+    else
+        dash_printf(LEVEL_WARN, "[BACKUP] Restore failed for %s %s\n", restore_title, restore_failed_path);
+    dash_backup_end_restore(result);
+    SDL_AtomicSet(&restore_state, result == RESTORE_OK ? RESTORED :
+                  result == RESTORE_RECOVERY_NEEDED ? RECOVERY_ERROR : RESTORE_ERROR);
+    return result != RESTORE_OK;
 }
 
 static void update_restore_highlight(void)
@@ -568,42 +542,61 @@ static void update_restore_highlight(void)
 static void restore_poll_cb(lv_timer_t *timer)
 {
     (void)timer;
-    if (!restore_status_lbl) return;
-
-    if (!restore_list_ready) {
-        lv_label_set_text(restore_status_lbl, "Loading snapshots...");
+    if (!restore_status_lbl) {
+        if (is_server_ready()) dash_panel_rebuild_body();
         return;
     }
 
-    if (restore_in_progress) {
-        lv_label_set_text(restore_status_lbl, "Restoring...");
+    int state = current_restore_state();
+    if (state == LIST_IDLE && ctx_title_id[0]) {
+        start_snapshot_list();
+        state = LISTING;
+    }
+    if (state == LISTING || state == RESTORING || state == LIST_IDLE) {
+        lv_label_set_text(restore_status_lbl, state == RESTORING ? "Restoring..." :
+                          state == LISTING ? "Loading snapshots..." : "No title ID.");
         return;
     }
-
-    /* Build list items once data arrives */
-    if (restore_list_ready && !restore_list_built && snapshot_count > 0) {
-        restore_list_built = true;
+    if (state == LIST_FAILED) {
+        lv_label_set_text(restore_status_lbl, "Could not load snapshots. Press A to retry.");
+        return;
+    }
+    if (state == RECOVERY_ERROR) {
+        lv_label_set_text(restore_status_lbl, "Restore incomplete. Check save storage and restart.");
+        return;
+    }
+    if (snapshot_count == 0) {
+        lv_label_set_text(restore_status_lbl, "No backups found for this game.");
+        return;
+    }
+    if (!restore_list_built) {
         dash_panel_rebuild_body();
         return;
     }
 
-    if (snapshot_count == 0) {
-        lv_label_set_text(restore_status_lbl,
-            dash_settings.backup_server[0] ? "No backups found for this game." : "No server configured.");
+    if (state == RESTORE_ERROR || state == RESTORED) {
+        update_restore_highlight();
+        if (state == RESTORED)
+            lv_label_set_text(restore_status_lbl, "Restore complete.");
+        else if (restore_failed_path[0])
+            lv_label_set_text_fmt(restore_status_lbl, "Restore failed. Press A to retry.\n%s",
+                                  restore_failed_path);
+        else
+            lv_label_set_text(restore_status_lbl, "Restore failed. Press A to retry.");
         return;
     }
-
     lv_label_set_text_fmt(restore_status_lbl, "UP/DOWN to select, A to restore. (%d/%d)",
                           restore_selected + 1, snapshot_count);
 }
 
 static void build_restore_section(lv_obj_t *body)
 {
+    restore_status_lbl = NULL;
+    restore_list_built = false;
+    if (backup_poll_timer) lv_timer_del(backup_poll_timer);
+    backup_poll_timer = lv_timer_create(restore_poll_cb, 500, NULL);
     if (!is_server_ready()) {
         build_loading_placeholder(body, "Restore Save");
-        /* Still start the poll timer so we rebuild when ready */
-        if (backup_poll_timer) lv_timer_del(backup_poll_timer);
-        backup_poll_timer = lv_timer_create(restore_poll_cb, 500, NULL);
         return;
     }
 
@@ -620,13 +613,17 @@ static void build_restore_section(lv_obj_t *body)
     restore_status_lbl = lv_label_create(body);
     lv_obj_set_style_text_font(restore_status_lbl, &dash_font_ui_14, LV_PART_MAIN);
     lv_obj_set_style_text_color(restore_status_lbl, EF_FG, LV_PART_MAIN);
+    lv_obj_set_width(restore_status_lbl, lv_pct(100));
+    lv_label_set_long_mode(restore_status_lbl, LV_LABEL_LONG_WRAP);
     lv_label_set_text(restore_status_lbl, "Loading snapshots...");
     lv_obj_set_style_pad_bottom(restore_status_lbl, 12, LV_PART_MAIN);
 
     memset(restore_items, 0, sizeof(restore_items));
     memset(restore_btns, 0, sizeof(restore_btns));
 
-    if (restore_list_ready && snapshot_count > 0) {
+    int state = current_restore_state();
+    if ((state == LIST_READY || state == RESTORED || state == RESTORE_ERROR) && snapshot_count > 0) {
+        restore_list_built = true;
         for (int i = 0; i < snapshot_count && i < MAX_SNAPSHOTS; i++) {
             /* Setting-row style: label+desc left, pill button right */
             lv_obj_t *row = lv_obj_create(body);
@@ -670,29 +667,23 @@ static void build_restore_section(lv_obj_t *body)
 
             restore_items[i] = row;
         }
-        restore_selected = 0;
         update_restore_highlight();
     }
-
-    /* Poll timer for status updates + deferred list build */
-    if (backup_poll_timer) lv_timer_del(backup_poll_timer);
-    backup_poll_timer = lv_timer_create(restore_poll_cb, 500, NULL);
-
-    /* Fetch snapshot list if not loaded */
-    if (!restore_list_ready && dash_settings.backup_server[0] && ctx_title_id[0]) {
-        restore_list_built = false;
-        SDL_Thread *t = SDL_CreateThread(fetch_snapshots_thread, "bk_list", NULL);
-        SDL_DetachThread(t);
-    }
+    restore_poll_cb(NULL);
 }
 
 static bool restore_on_key(lv_key_t key)
 {
-    /* Update highlight immediately on any focus change */
+    if (!restore_status_lbl) return false;
+    int state = current_restore_state();
+    if (state == LIST_FAILED && key == LV_KEY_ENTER) {
+        start_snapshot_list();
+        restore_poll_cb(NULL);
+        return true;
+    }
+    if (!restore_list_built || state == RESTORING || state == RECOVERY_ERROR) return false;
     update_restore_highlight();
-
-    if (!restore_list_ready || snapshot_count == 0) return false;
-
+    if (key == LV_KEY_UP || key == LV_KEY_DOWN) SDL_AtomicSet(&restore_state, LIST_READY);
     if (key == LV_KEY_UP) {
         restore_selected = (restore_selected - 1 + snapshot_count) % snapshot_count;
         update_restore_highlight();
@@ -707,13 +698,23 @@ static bool restore_on_key(lv_key_t key)
             lv_obj_scroll_to_view(restore_items[restore_selected], LV_ANIM_ON);
         return true;
     }
-    if (key == LV_KEY_ENTER && !restore_in_progress) {
-        pill_btn_restyle(restore_btns[restore_selected], &PILL_BUSY, EF_FG);
-        SDL_Thread *t = SDL_CreateThread(restore_snapshot_thread, "bk_restore",
-                                         (void *)(intptr_t)restore_selected);
-        SDL_DetachThread(t);
-        if (restore_status_lbl)
-            lv_label_set_text(restore_status_lbl, "Restoring...");
+    if (key == LV_KEY_ENTER) {
+        restore_failed_path[0] = '\0';
+        if (dash_backup_begin_restore()) {
+            strcpy(restore_name, snapshots[restore_selected].name);
+            SDL_AtomicSet(&restore_state, RESTORING);
+            SDL_Thread *t = SDL_CreateThread(restore_snapshot_thread, "bk_restore", NULL);
+            if (t) {
+                SDL_DetachThread(t);
+                pill_btn_restyle(restore_btns[restore_selected], &PILL_BUSY, EF_FG);
+            } else {
+                dash_backup_end_restore(RESTORE_FAILED);
+                SDL_AtomicSet(&restore_state, RESTORE_ERROR);
+            }
+        } else {
+            SDL_AtomicSet(&restore_state, RESTORE_ERROR);
+        }
+        restore_poll_cb(NULL);
         return true;
     }
     return false;
@@ -740,10 +741,9 @@ static void backup_panel_on_close(void)
 static void ctx_open_backup_browser(void *param)
 {
     (void)param;
-    restore_list_ready = false;
+    int state = SDL_AtomicGet(&restore_state);
+    if (state != LISTING && state != RESTORING) SDL_AtomicSet(&restore_state, LIST_IDLE);
     restore_list_built = false;
-    snapshot_count = 0;
-    restore_selected = 0;
 
     static dash_panel_config_t panel_cfg;
     panel_cfg.nav_title = "SAVE BACKUPS";
